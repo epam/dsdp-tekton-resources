@@ -1,0 +1,330 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: create-master-candidate-schema
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to create a schema of the registry-regulations.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to create a schema of the registry-regulations.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+      default: "registry-regulations"
+  steps:
+    - name: create-master-candidate-schema
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GERRIT_PROJECT
+          value: $(params.gerrit_project)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+        REGISTRY_REGULATION_DIR="$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+
+        declare REGISTRY_VERSION DATA_LOAD_PATH DATA_LOAD_TMP_PATH ANALYTICAL_INSTANCE_REGISTRY_DATABASE_URL \
+          OPERATIONAL_INSTANCE_REGISTRY_DATABASE_URL LIQUIBASE_CLASSPATH \
+          LIQUIBASE_PRE_DEPLOY_SCRIPT LIQUIBASE_MAIN_SCRIPT LIQUIBASE_POST_DEPLOY_SCRIPT \
+          REGISTRY_REGULATIONS_OWNER_ROLE REGISTRY_REGULATIONS_OWNER_PASS \
+          OPERATIONAL_PG_USER OPERATIONAL_POD_NAME
+        readonly REGISTRY_REGULATION_REPOSITORY_NAME REGISTRY_REGULATION_DIR
+
+        function clone_registry_regulations_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa \
+            && chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        function exec_liquibase_script() {
+          local command
+          command="java -cp ${LIQUIBASE_CLASSPATH}"
+          for key in "${!liquibase_cmd_params[@]}"; do
+            command+=" -D${key}=${liquibase_cmd_params[${key}]}"
+          done
+          command+=" liquibase.integration.commandline.LiquibaseCommandLine"
+          for key in "${!liquibase_jar_params[@]}"; do
+            command+=" --${key}=${liquibase_jar_params[${key}]}"
+          done
+          command+=" ${method}"
+          eval "${command}"
+        }
+
+        function init_values() {
+          mv /utilities/liquibase-repositories /workspace/
+          local roles_secret_name operational_cluster_secret_name \
+            analytical_cluster_secret_name
+          roles_secret_name="citus-roles-secrets"
+          operational_cluster_secret_name="operational-pguser-postgres"
+          analytical_cluster_secret_name="analytical-pguser-postgres"
+          LIQUIBASE_CLASSPATH="/utilities/liquibase/liquibase.jar:\
+        /utilities/liquibase/lib/picocli.jar:\
+        /utilities/liquibase/lib/postgresql-42.7.9.jar:\
+        /utilities/liquibase/lib/liquibase-ddm-ext.jar:\
+        /utilities/liquibase/lib/jackson-databind.jar:\
+        /utilities/liquibase/lib/jackson-core.jar:\
+        /utilities/liquibase/lib/jackson-annotations.jar"
+          LIQUIBASE_PRE_DEPLOY_SCRIPT="../../liquibase-repositories/changelog-master-pre-deploy.xml"
+          LIQUIBASE_MAIN_SCRIPT="data-model/main-liquibase.xml"
+          LIQUIBASE_POST_DEPLOY_SCRIPT="../../liquibase-repositories/changelog-master-post-deploy.xml"
+          REGISTRY_REGULATIONS_OWNER_ROLE=$(
+            kubectl get secret "${roles_secret_name}" \
+              --template '{{ "{{" }} .data.regOwnerName | base64decode {{ "}}" }}'
+          )
+          REGISTRY_REGULATIONS_OWNER_PASS=$(
+            kubectl get secret "${roles_secret_name}" \
+              --template '{{ "{{" }} .data.regOwnerPass | base64decode {{ "}}" }}'
+          )
+          OPERATIONAL_PG_USER=$(
+            kubectl get secret "${operational_cluster_secret_name}" \
+            --template='{{ "{{" }} .data.user | base64decode {{ "}}" }}'
+          )
+          OPERATIONAL_PG_PASS=$(
+            kubectl get secret "${operational_cluster_secret_name}" \
+              --template='{{ "{{" }} .data.password | base64decode }}'
+          )
+          ANALYTICAL_PG_USER=$(
+            kubectl get secret "${analytical_cluster_secret_name}" \
+              --template='{{ "{{" }} .data.user | base64decode }}'
+          )
+          ANALYTICAL_PG_PASS=$(
+            kubectl get secret "${analytical_cluster_secret_name}" \
+              --template='{{ "{{" }} .data.password | base64decode }}'
+          )
+          OPERATIONAL_POD_NAME=$(
+            kubectl get pod \
+              -l postgres-operator.crunchydata.com/patroni=operational-ha \
+              -o jsonpath='{.items[*].metadata.name}'
+          )
+          REGISTRY_VERSION=$(yq read settings.yaml 'settings.general.version')
+          DATA_LOAD_PATH="/pgdata/data-load"
+          DATA_LOAD_TMP_PATH="/tmp/data-load"
+          ANALYTICAL_INSTANCE_REGISTRY_DATABASE_URL="jdbc:postgresql://analytical-primary:5432/registry"
+          OPERATIONAL_INSTANCE_REGISTRY_DATABASE_URL="jdbc:postgresql://operational-primary:5432/registry"
+        }
+
+        function delete_data_load_files() {
+          echo "[INFO] Removing data-load from previous using"
+          kubectl exec "${OPERATIONAL_POD_NAME}" -c database -- bash -c \
+            "rm -rf ${DATA_LOAD_PATH} ${DATA_LOAD_TMP_PATH} || true"
+        }
+
+        function copy_data_load_files() {
+          echo "[INFO] Copying data-load files"
+          kubectl exec "${OPERATIONAL_POD_NAME}" -c database -- bash -c \
+            "mkdir -p ${DATA_LOAD_PATH}; ln -s ${DATA_LOAD_PATH}/ ${DATA_LOAD_TMP_PATH} || true"
+          kubectl cp data-model/data-load "${OPERATIONAL_POD_NAME}":/pgdata -c database || true
+        }
+
+        function run_pre_deploy_liquibase_script_on_operational() {
+          local -A liquibase_cmd_params liquibase_jar_params
+          local method
+          liquibase_cmd_params=(
+            ["liquibase.secureParsing"]="false"
+            ["dbname"]="registry"
+            ["reg_version"]="${REGISTRY_VERSION}"
+          )
+          liquibase_jar_params=(
+            ["liquibaseSchemaName"]="public"
+            ["driver"]="org.postgresql.Driver"
+            ["changeLogFile"]="${LIQUIBASE_PRE_DEPLOY_SCRIPT}"
+            ["url"]="${OPERATIONAL_INSTANCE_REGISTRY_DATABASE_URL}"
+            ["username"]="${REGISTRY_REGULATIONS_OWNER_ROLE}"
+            ["password"]="${REGISTRY_REGULATIONS_OWNER_PASS}"
+            ["contexts"]="all,pub"
+            ["databaseChangeLogTableName"]="ddm_db_changelog"
+            ["databaseChangeLogLockTableName"]="ddm_db_changelog_lock"
+            ["logLevel"]="INFO"
+          )
+          method="update"
+
+          echo "[INFO] Running pre-deploy script on the operational-instance..."
+          exec_liquibase_script liquibase_cmd_params liquibase_jar_params method
+        }
+
+        function run_pre_deploy_liquibase_script_on_analytical() {
+          local -A liquibase_cmd_params liquibase_jar_params
+          local method
+          liquibase_cmd_params=(
+            ["liquibase.secureParsing"]="false"
+            ["conn.host"]="operational-primary"
+            ["conn.dbname"]="registry"
+            ["conn.port"]="5432"
+            ["dbname"]="registry"
+            ["reg_version"]="${REGISTRY_VERSION}"
+          )
+          liquibase_jar_params=(
+            ["liquibaseSchemaName"]="public"
+            ["driver"]="org.postgresql.Driver"
+            ["changeLogFile"]="${LIQUIBASE_PRE_DEPLOY_SCRIPT}"
+            ["url"]="${ANALYTICAL_INSTANCE_REGISTRY_DATABASE_URL}"
+            ["username"]="${REGISTRY_REGULATIONS_OWNER_ROLE}"
+            ["password"]="${REGISTRY_REGULATIONS_OWNER_PASS}"
+            ["contexts"]="all,sub"
+            ["databaseChangeLogTableName"]="ddm_db_changelog"
+            ["databaseChangeLogLockTableName"]="ddm_db_changelog_lock"
+            ["logLevel"]="INFO"
+          )
+          method="update"
+
+          echo "[INFO] Running pre-deploy script on the analytical-instance..."
+          exec_liquibase_script liquibase_cmd_params liquibase_jar_params method
+        }
+
+        function run_main_deploy_liquibase_script_on_operational() {
+          local -A liquibase_cmd_params liquibase_jar_params
+          local method
+          liquibase_cmd_params=(
+            ["liquibase.secureParsing"]="false"
+          )
+          liquibase_jar_params=(
+            ["liquibaseSchemaName"]="public"
+            ["driver"]="org.postgresql.Driver"
+            ["changeLogFile"]="${LIQUIBASE_MAIN_SCRIPT}"
+            ["url"]="${OPERATIONAL_INSTANCE_REGISTRY_DATABASE_URL}"
+            ["username"]="${REGISTRY_REGULATIONS_OWNER_ROLE}"
+            ["password"]="${REGISTRY_REGULATIONS_OWNER_PASS}"
+            ["contexts"]="all,pub"
+            ["databaseChangeLogTableName"]="ddm_db_changelog"
+            ["databaseChangeLogLockTableName"]="ddm_db_changelog_lock"
+            ["logLevel"]="INFO"
+          )
+          method="update"
+
+          echo "[INFO] Running main-deploy script on the operational-instance..."
+          exec_liquibase_script liquibase_cmd_params liquibase_jar_params method
+        }
+
+        function run_main_deploy_liquibase_script_on_analytical() {
+          local -A liquibase_cmd_params liquibase_jar_params
+          local method
+          liquibase_cmd_params=(
+            ["liquibase.secureParsing"]="false"
+          )
+          liquibase_jar_params=(
+            ["liquibaseSchemaName"]="public"
+            ["driver"]="org.postgresql.Driver"
+            ["changeLogFile"]="${LIQUIBASE_MAIN_SCRIPT}"
+            ["url"]="${ANALYTICAL_INSTANCE_REGISTRY_DATABASE_URL}"
+            ["username"]="${REGISTRY_REGULATIONS_OWNER_ROLE}"
+            ["password"]="${REGISTRY_REGULATIONS_OWNER_PASS}"
+            ["contexts"]="all,sub"
+            ["databaseChangeLogTableName"]="ddm_db_changelog"
+            ["databaseChangeLogLockTableName"]="ddm_db_changelog_lock"
+            ["logLevel"]="INFO"
+          )
+          method="update"
+
+          echo "[INFO] Running main-deploy script on the analytical-instance..."
+          exec_liquibase_script liquibase_cmd_params liquibase_jar_params method
+        }
+
+        function run_post_deploy_liquibase_script_on_operational() {
+          local -A liquibase_cmd_params liquibase_jar_params
+          local method
+          liquibase_cmd_params=(
+            ["liquibase.secureParsing"]="false"
+            ["dbname"]="registry"
+            ["reg_version"]="${REGISTRY_VERSION}"
+          )
+          liquibase_jar_params=(
+            ["liquibaseSchemaName"]="public"
+            ["driver"]="org.postgresql.Driver"
+            ["changeLogFile"]="${LIQUIBASE_POST_DEPLOY_SCRIPT}"
+            ["url"]="${OPERATIONAL_INSTANCE_REGISTRY_DATABASE_URL}"
+            ["username"]="${OPERATIONAL_PG_USER}"
+            ["password"]="${OPERATIONAL_PG_PASS}"
+            ["contexts"]="all,pub"
+            ["databaseChangeLogTableName"]="ddm_db_changelog"
+            ["databaseChangeLogLockTableName"]="ddm_db_changelog_lock"
+            ["logLevel"]="INFO"
+          )
+          method="update"
+
+          echo "[INFO] Running post-deploy script on the operational-instance..."
+          exec_liquibase_script liquibase_cmd_params liquibase_jar_params method
+        }
+
+        function run_post_deploy_liquibase_script_on_analytical() {
+          local -A liquibase_cmd_params liquibase_jar_params
+          local method
+          liquibase_cmd_params=(
+            ["liquibase.secureParsing"]="false"
+            ["dbname"]="registry"
+            ["reg_version"]="${REGISTRY_VERSION}"
+          )
+          liquibase_jar_params=(
+            ["liquibaseSchemaName"]="public"
+            ["driver"]="org.postgresql.Driver"
+            ["changeLogFile"]="${LIQUIBASE_POST_DEPLOY_SCRIPT}"
+            ["url"]="${ANALYTICAL_INSTANCE_REGISTRY_DATABASE_URL}"
+            ["username"]="${ANALYTICAL_PG_USER}"
+            ["password"]="${ANALYTICAL_PG_PASS}"
+            ["contexts"]="all,sub"
+            ["databaseChangeLogTableName"]="ddm_db_changelog"
+            ["databaseChangeLogLockTableName"]="ddm_db_changelog_lock"
+            ["logLevel"]="INFO"
+          )
+          method="update"
+
+          echo "[INFO] Running post-deploy script on the analytical-instance..."
+          exec_liquibase_script liquibase_cmd_params liquibase_jar_params method
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_DIR}"
+        }
+
+        trap clean_files EXIT
+
+        function create_master_candidate_schema() {
+          clone_registry_regulations_repository
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+          init_values
+          delete_data_load_files
+          copy_data_load_files
+          run_pre_deploy_liquibase_script_on_operational
+          run_pre_deploy_liquibase_script_on_analytical
+          run_main_deploy_liquibase_script_on_operational
+          run_main_deploy_liquibase_script_on_analytical
+          run_post_deploy_liquibase_script_on_operational
+          run_post_deploy_liquibase_script_on_analytical
+          delete_data_load_files
+          popd >/dev/null || exit 1
+        }
+
+        function main() {
+          create_master_candidate_schema
+        }
+
+        main "$@"
+{{- end }}

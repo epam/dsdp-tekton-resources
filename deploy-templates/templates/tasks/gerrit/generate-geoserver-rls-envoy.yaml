@@ -1,0 +1,164 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: generate-geoserver-rls-envoy
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used for deploying geoserver-rls-envoy.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used for deploying geoserver-rls-envoy.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+  steps:
+    - name: generate-geoserver-rls-envoy
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GERRIT_PROJECT
+          value: $(params.gerrit_project)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        SVC_GEN_UTIL_JAR="/utilities/service-generation-utility/service-generation-utility.jar"
+        SVC_GEN_MODULES="--module=geoserver-rls"
+        GEOSERVER_RLS_DIR="geoserver-rls"
+        GEOSERVER_RLS_DEPLOY_TEMPLATES_PATH="${GEOSERVER_RLS_DIR}/deploy-templates"
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+        REGISTRY_VALUES_FILE="registry-values.yaml"
+
+        declare  NAMESPACE GEOSERVER_RLS_DEPLOY_TEMPLATES_PATH REGISTRY_REGULATION_REPOSITORY_NAME \
+                 DATABASE_HOST DATABASE_NAME DATABASE_PORT POSTGRES_USERNAME POSTGRES_PASSWORD SVC_GEN_MODULES \
+                 SVC_GEN_UTIL_JAR REGISTRY_VALUES_FILE
+
+
+        function init_default_values() {
+          local operational_secret_name
+
+          operational_secret_name="operational-pguser-postgres"
+
+          DATABASE_HOST="operational-primary"
+          DATABASE_NAME="registry"
+          DATABASE_PORT="5432"
+
+          POSTGRES_USERNAME=$(
+            kubectl get secret "${operational_secret_name}" \
+              --template='{{ "{{" }} .data.user | base64decode {{ "}}" }}'
+          )
+          POSTGRES_PASSWORD=$(
+            kubectl get secret "${operational_secret_name}" \
+              --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+        }
+
+        function generating_geoserver_rls_filter() {
+          echo  "[INFO] Generating geoserver-rls repository with deployment-templates"
+
+          debug_status=""
+          helm get values registry-configuration | tail -n +2 > "${REGISTRY_REGULATION_REPOSITORY_NAME}/${REGISTRY_VALUES_FILE}"
+          if [ "${LOG_LEVEL}" == "debug" ]
+          then
+            debug_status="1>&2"
+          fi
+
+          {
+              java -jar  \
+              -DPOSTGRES_PASSWORD="${POSTGRES_PASSWORD}" \
+              -DPOSTGRES_USER="${POSTGRES_USERNAME}" \
+              -DDB_NAME="${DATABASE_NAME}" \
+              -DDB_URL="${DATABASE_HOST}" \
+              -DDB_PORT="${DATABASE_PORT}" \
+              -Dsettings="${REGISTRY_REGULATION_REPOSITORY_NAME}/settings.yaml" \
+              -DPLATFORM_VALUES_PATH="${REGISTRY_REGULATION_REPOSITORY_NAME}/${REGISTRY_VALUES_FILE}" \
+              "${SVC_GEN_UTIL_JAR}" \
+              "${SVC_GEN_MODULES}" \
+              "${debug_status}"
+          } || {
+              echo "[ERROR] Failed to generate SVG utility for creating GeoServer RLS chart."
+              exit 1
+          }
+
+          cp "${REGISTRY_REGULATION_REPOSITORY_NAME}/${REGISTRY_VALUES_FILE}" \
+             "${GEOSERVER_RLS_DEPLOY_TEMPLATES_PATH}/${REGISTRY_VALUES_FILE}"
+
+          echo "[INFO] Successfully generated GeoServer RLS chart"
+
+        }
+
+        function deploy_geoserver_rls_envoy_filter() {
+          echo "[INFO] Deploying GeoServer RLS envoy filter"
+
+          helm_upgrade="helm upgrade --install registry-geoserver-rls ."
+          helm_upgrade+=" --wait --values ${REGISTRY_VALUES_FILE}"
+          helm_upgrade+=" --namespace ${NAMESPACE}"
+          {
+            eval "${helm_upgrade}"
+          } || {
+            echo "[ERROR] Failed to deploy registry-geoserver-rls release"
+            exit 1
+          }
+        }
+
+        function clone_registry_regulations_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        function clean_files() {
+          rm -rf "${GEOSERVER_RLS_DIR}"
+          rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        trap clean_files EXIT
+
+        function generate_geoserver_rls_envoy() {
+          clone_registry_regulations_repository
+          init_default_values
+          generating_geoserver_rls_filter
+
+          pushd "${GEOSERVER_RLS_DEPLOY_TEMPLATES_PATH}" >/dev/null || exit 1
+
+          deploy_geoserver_rls_envoy_filter
+
+          popd >/dev/null || exit 1
+
+        }
+
+
+        function main() {
+          generate_geoserver_rls_envoy
+        }
+
+        main "$@"
+{{- end }}

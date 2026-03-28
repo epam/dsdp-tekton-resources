@@ -1,0 +1,39 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: cleanup-version-candidates-data
+spec:
+  description: >-
+    The following pipeline can be used to cleanup version candidates databases.
+  params:
+    - default: info
+      description: info or debug.
+      name: log_level
+      type: string
+  tasks:
+    - name: cleanup-version-candidates-databases
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-version-candidates-databases
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-registry-regulation-management-volume
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-registry-regulation-management-volume
+      workspaces:
+        - name: source
+          workspace: source
+  workspaces:
+    - description: >-
+        The workspaces which can be used to cleanup version candidates databases.
+      name: source
+{{- end }}

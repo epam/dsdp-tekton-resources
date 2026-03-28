@@ -1,0 +1,238 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-nexus
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to cleanup Platform or Registry Nexus
+    from the data services artifacts.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to work with file while cleaning up 
+        Platform or Registry Nexus from the data services artifacts.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: cleanup-nexus
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        ARTIFACTS_STORAGE=$(helm get values registry-configuration \
+          | grep 'artifactsStorage: ' \
+          | awk '{print $2}'
+        )
+        declare NEXUS_BASE_URL NEXUS_CI_USER_SECRET NEXUS_CI_USER_USERNAME \
+          NEXUS_CI_USER_PASSWORD REGISTRY_DATA_COMPONENTS_ID_IN_PLATFORM_NEXUS
+        readonly NAMESPACE ARTIFACTS_STORAGE
+
+        function init_registry_nexus_vars() {
+          NEXUS_BASE_URL="http://nexus:8081/nexus"
+          NEXUS_CI_USER_SECRET="nexus-ci.user"
+          NEXUS_CI_USER_USERNAME=$(kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+            --template='{{ "{{" }} .data.username | base64decode {{ "}}" }}'
+          )
+          NEXUS_CI_USER_PASSWORD=$(kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+            --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+        }
+
+        function init_platform_nexus_vars() {
+          NEXUS_BASE_URL="http://nexus.control-plane-nexus.svc:8081/nexus"
+          NEXUS_CI_USER_SECRET="nexus-admin-${NAMESPACE}"
+          NEXUS_CI_USER_USERNAME=$(kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+            --template='{{ "{{" }} .data.username | base64decode {{ "}}" }}'
+          )
+          NEXUS_CI_USER_PASSWORD=$(kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+            --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+        }
+
+        function trigger_manual_nexus_task() {
+          local nexus_tasks_api_url nexus_api_response nexus_task_id \
+            nexus_task_current_state nexus_task_last_run_result
+
+          nexus_tasks_api_url="${NEXUS_BASE_URL}/service/rest/v1/tasks"
+          nexus_api_response=$(curl --silent --user "${NEXUS_CI_USER_USERNAME}:${NEXUS_CI_USER_PASSWORD}" \
+            --header "Content-Type: application/json" \
+            --request GET "${nexus_tasks_api_url}"
+          )
+          nexus_task_id=$(echo "${nexus_api_response}" | jq -r --arg nexus_task_name \
+            "${nexus_task_name}" '.items[] | select(.name == $nexus_task_name) | .id'
+          )
+          curl --silent --user "${NEXUS_CI_USER_USERNAME}:${NEXUS_CI_USER_PASSWORD}" \
+            --header "Content-Type: application/json" \
+            --request POST "${nexus_tasks_api_url}/${nexus_task_id}/run"
+
+          if [[ "${nexus_wait_task}" == "true" ]]; then
+            local attempt max_attempts
+            attempt=0
+            max_attempts=5
+
+            while [[ "${attempt}" -lt "${max_attempts}" ]]; do
+              nexus_api_response=$(curl --silent --user "${NEXUS_CI_USER_USERNAME}:${NEXUS_CI_USER_PASSWORD}" \
+                --header "Content-Type: application/json" \
+                --request GET "${nexus_tasks_api_url}/${nexus_task_id}"
+              )
+              nexus_task_current_state=$(echo "${nexus_api_response}" | jq -r '.currentState')
+              nexus_task_last_run_result=$(echo "${nexus_api_response}" | jq -r '.lastRunResult')
+
+              echo "[INFO] Wait for ${nexus_task_name} task."
+              if [[ "${nexus_task_current_state}" == "WAITING" && "${nexus_task_last_run_result}" == "OK" ]]; then
+                echo "Task ${nexus_task_name} has been successfully executed."
+                break
+              else
+                sleep 10
+              fi
+              attempt=$(( attempt+1 ))
+            done
+            if [[ "${attempt}" -eq "${max_attempts}" ]]; then
+              echo "[ERROR] Attempts limit is reached and cannot wait ${nexus_task_name} task!" >&2
+              exit 1
+            fi
+          fi
+        }
+
+        function get_registry_data_components_id_in_platform_nexus() {
+          local nexus_components_api_url nexus_api_response nexus_api_response \
+            nexus_continuation_token registry_data_components_id_in_platform_nexus_tmp \
+            registry_data_components_id_with_token
+
+          nexus_components_api_url="${NEXUS_BASE_URL}/service/rest/v1/components?repository=${platform_nexus_repository_name}"
+          nexus_api_response=$(curl --silent --user "${NEXUS_CI_USER_USERNAME}:${NEXUS_CI_USER_PASSWORD}" \
+            --header "Content-Type: application/json" \
+            --request GET "${nexus_components_api_url}"
+          )
+          nexus_continuation_token=$(echo "${nexus_api_response}" | jq -r '.continuationToken')
+
+          registry_data_components_id_in_platform_nexus_tmp=$(echo "${nexus_api_response}" \
+            | jq -r --arg pattern "${platform_nexus_repository_search_pattern}" '.items[] | select(.name | match($pattern)) | .id')
+          registry_data_components_id_in_platform_nexus_tmp=$(echo "${registry_data_components_id_in_platform_nexus_tmp}" | tr -d ' ')
+          while IFS=$'\n' read -r registry_data_component_id; do
+            REGISTRY_DATA_COMPONENTS_ID_IN_PLATFORM_NEXUS+=("${registry_data_component_id}")
+          done <<< "${registry_data_components_id_in_platform_nexus_tmp}"
+
+          while [[ "${nexus_continuation_token}" != "null" ]]; do
+            local nexus_api_response_with_token
+            nexus_api_response_with_token=$(curl --silent --user "${NEXUS_CI_USER_USERNAME}:${NEXUS_CI_USER_PASSWORD}" \
+              --header "Content-Type: application/json" \
+              --request GET "${nexus_components_api_url}&continuationToken=${nexus_continuation_token}"
+            )
+            nexus_continuation_token=$(echo "${nexus_api_response_with_token}" | jq -r '.continuationToken')
+
+            registry_data_components_id_with_token=$(echo "${nexus_api_response_with_token}" \
+              | jq -r --arg pattern "${platform_nexus_repository_search_pattern}" '.items[] | select(.name | match($pattern)) | .id')
+            registry_data_components_id_with_token=$(echo "${registry_data_components_id_with_token}" | tr -d ' ')
+            while IFS=$'\n' read -r registry_data_component_id; do
+              REGISTRY_DATA_COMPONENTS_ID_IN_PLATFORM_NEXUS+=("${registry_data_component_id}")
+            done <<< "${registry_data_components_id_with_token}"
+          done
+
+          for i in "${!REGISTRY_DATA_COMPONENTS_ID_IN_PLATFORM_NEXUS[@]}"; do
+            if [[ -z "${REGISTRY_DATA_COMPONENTS_ID_IN_PLATFORM_NEXUS[i]// /}" ]]; then
+              unset 'REGISTRY_DATA_COMPONENTS_ID_IN_PLATFORM_NEXUS[i]'
+            fi
+          done
+          REGISTRY_DATA_COMPONENTS_ID_IN_PLATFORM_NEXUS=("${REGISTRY_DATA_COMPONENTS_ID_IN_PLATFORM_NEXUS[@]}")
+        }
+
+        function delete_components_from_platform_nexus() {
+          local nexus_components_api_url
+
+          for registry_data_component_id in "${REGISTRY_DATA_COMPONENTS_ID_IN_PLATFORM_NEXUS[@]}"; do
+            nexus_components_api_url="${NEXUS_BASE_URL}/service/rest/v1/components/${registry_data_component_id}"
+            curl --silent --user "${NEXUS_CI_USER_USERNAME}:${NEXUS_CI_USER_PASSWORD}" \
+              --header "Content-Type: application/json" \
+              --request DELETE "${nexus_components_api_url}"
+          done
+        }
+
+        function delete_artifacts_from_registry_nexus() {
+          local nexus_task_name nexus_wait_task
+          local -a ordering
+          local -A registry_tasks
+          ordering=("Cleanup service" "docker-delete-unused-manifest-and-tags"
+            "rebuild-repository-index" "compact-blobstore-docker-registry"
+            "compact-blobstore-edp-maven"
+          )
+          registry_tasks=(["Cleanup service"]="true" ["docker-delete-unused-manifest-and-tags"]="true"
+            ["rebuild-repository-index"]="true" ["compact-blobstore-docker-registry"]="true"
+            ["compact-blobstore-edp-maven"]="true"
+          )
+
+          echo "[INFO] Deleting artifacts from the Registry Nexus"
+          for key in "${ordering[@]}"; do
+            nexus_task_name="${key}"
+            nexus_wait_task="${registry_tasks[${key}]}"
+            trigger_manual_nexus_task "${nexus_task_name}" "${nexus_wait_task}"
+          done
+        }
+
+        function delete_artifacts_from_platform_nexus() {
+          local platform_nexus_repository_name platform_nexus_repository_search_pattern
+          local -a ordering
+          local -A platform_nexus_repositories_with_search_patters platform_tasks
+          ordering=("docker-delete-unused-manifest-and-tags"
+            "rebuild-repository-index" "compact-blobstore-docker-registry"
+            "compact-blobstore-edp-maven"
+          )
+          platform_nexus_repositories_with_search_patters=(
+            ["docker-registry"]=".*/${NAMESPACE}/.*" ["${NAMESPACE}"]=".*"
+          )
+          platform_tasks=(["docker-delete-unused-manifest-and-tags"]="true"
+            ["rebuild-repository-index"]="true" ["compact-blobstore-docker-registry"]="true"
+            ["compact-blobstore-edp-maven"]="true"
+          )
+
+          echo "[INFO] Deleting artifacts from the Platform Nexus"
+          for key in "${!platform_nexus_repositories_with_search_patters[@]}"; do
+            platform_nexus_repository_name="${key}"
+            platform_nexus_repository_search_pattern="${platform_nexus_repositories_with_search_patters[${key}]}"
+            get_registry_data_components_id_in_platform_nexus "${platform_nexus_repository_name}" "${platform_nexus_repository_search_pattern}"
+            delete_components_from_platform_nexus
+          done
+
+          for key in "${ordering[@]}"; do
+            nexus_task_name="${key}"
+            nexus_wait_task="${platform_tasks[${key}]}"
+            trigger_manual_nexus_task "${nexus_task_name}" "${nexus_wait_task}"
+          done
+        }
+
+        function cleanup_nexus() {
+          if [[ "${ARTIFACTS_STORAGE}" == "registry" ]]; then
+            init_registry_nexus_vars
+            delete_artifacts_from_registry_nexus
+          else
+            init_platform_nexus_vars
+            delete_artifacts_from_platform_nexus
+          fi
+        }
+
+        function main() {
+          cleanup_nexus
+        }
+
+        main "$@"
+
+{{- end }}

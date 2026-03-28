@@ -1,0 +1,63 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: workspace-configmap
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to create or delete workspace configmap.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to create or delete workspace configmap.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: pipeline_run_name
+      type: string
+    - name: configmap_action
+      type: string
+  steps:
+    - name: workspace-configmap
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: PIPELINE_RUN_NAME
+          value: $(params.pipeline_run_name)
+        - name: CONFIGMAP_ACTION
+          value: $(params.configmap_action)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        function init_workspace_configmap() {
+          echo "[INFO] Starting to ${CONFIGMAP_ACTION} workspace configmap..."
+          if [[ "${CONFIGMAP_ACTION}" == "create" ]]; then
+            kubectl "${CONFIGMAP_ACTION}" configmap "workspace-${PIPELINE_RUN_NAME}"
+          else
+            kubectl "${CONFIGMAP_ACTION}" configmap "workspace-${PIPELINE_RUN_NAME}" \
+              || echo "[WARNING] Error to ${CONFIGMAP_ACTION} workspace configmap"
+          fi
+        }
+
+        function workspace_configmap() {
+          init_workspace_configmap
+        }
+
+        function main() {
+          workspace_configmap
+        }
+
+        main "$@"

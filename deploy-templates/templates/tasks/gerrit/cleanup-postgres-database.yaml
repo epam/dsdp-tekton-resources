@@ -1,0 +1,363 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-postgres-database
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to cleanup postgres database.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to cleanup postgres database.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: cleanup-postgres-database
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        ANALYTICAL_POD_NAME=$(
+          kubectl get pod \
+            -l postgres-operator.crunchydata.com/patroni=analytical-ha \
+            -o jsonpath='{.items[*].metadata.name}'
+        )
+        OPERATIONAL_POD_NAME=$(
+          kubectl get pod \
+            -l postgres-operator.crunchydata.com/patroni=operational-ha \
+            -o jsonpath='{.items[*].metadata.name}'
+        )
+        CLEANUP_REGISTRY_SQL="CleanupRegistry.sql"
+        CLEANUP_PROCESS_HISTORY_SQL="CleanupProcessHistory.sql"
+        CLEANUP_CAMUNDA_SQL="CleanupCamunda.sql"
+        CLEANUP_NOTIFICATIONS_SQL="CleanupNotifications.sql"
+        CLEANUP_EXCERPT_SQL="CleanupExcerptTemplate.sql"
+        ROLES_SECRET_NAME="citus-roles-secrets"
+        REGISTRY_OWNER_ROLE_NAME=$(
+          kubectl get secret "${ROLES_SECRET_NAME}" \
+            --template='{{ "{{" }} .data.regOwnerName | base64decode {{ "}}" }}'
+        )
+        declare SUBSCRIPTION_CONNECTION_INFO
+        readonly CLEANUP_REGISTRY_SQL ROLES_SECRET_NAME REGISTRY_OWNER_ROLE_NAME \
+          ANALYTICAL_POD_NAME OPERATIONAL_POD_NAME CLEANUP_PROCESS_HISTORY_SQL \
+          CLEANUP_CAMUNDA_SQL CLEANUP_NOTIFICATIONS_SQL CLEANUP_EXCERPT_SQL
+
+        function scale_deployments() {
+          echo "[INFO] Scaling deployment ${deployment_name} to ${replicas} replicas..."
+          kubectl scale --replicas="${replicas}" deployment/"${deployment_name}"
+          echo "[INFO] Deployment ${deployment_name} has been successfully scaled to ${replicas} replicas"
+        }
+
+        function create_cleanup_registry_database_sql_script() {
+          echo "[INFO] Creating sql script - ${CLEANUP_REGISTRY_SQL}..."
+          cat <<EOF > "${CLEANUP_REGISTRY_SQL}"
+        -- drop schema registry (if exists)
+        -- NB. This command also deletes tables from publication and subscription lists and table's distribution from citus
+        drop schema if exists registry cascade;
+
+        -- clean table ddm_liquibase_metadata
+        truncate table only ddm_liquibase_metadata;
+        -- restart sequence ddm_liquibase_metadata_metadata_id_seq
+        alter sequence ddm_liquibase_metadata_metadata_id_seq restart;
+
+        -- clean table ddm_rls_metadata
+        truncate table only ddm_rls_metadata;
+        -- restart sequence ddm_rls_metadata_rls_id_seq
+        alter sequence ddm_rls_metadata_rls_id_seq restart;
+
+        -- clean table ddm_role_permission
+        truncate table only ddm_role_permission;
+        -- restart sequence ddm_role_permission_permission_id_seq
+        alter sequence ddm_role_permission_permission_id_seq restart;
+
+        -- clean table ddm_source_application
+        truncate table only ddm_source_application;
+
+        -- clean table ddm_source_business_process
+        truncate table only ddm_source_business_process;
+
+        -- clean table ddm_source_system
+        truncate table only ddm_source_system;
+
+        -- clean table ddm_db_changelog from registry changeset's info
+        delete
+        from ddm_db_changelog
+        where author <> 'platform';
+
+        -- clean possible locks from previous registry deployments
+        delete from ddm_db_changelog_lock
+          where locked = true and lockedby like 'dataplatform-jenkins-agent%';
+
+        -- create schema registry
+        create schema if not exists registry;
+        alter schema registry owner to ${REGISTRY_OWNER_ROLE_NAME};
+
+        -- grants
+        grant usage on schema registry to public;
+
+        -- schema archive
+        -- drop schema archive (if exists)
+        drop schema if exists archive cascade;
+
+        -- create schema archive
+        create schema if not exists archive;
+        alter schema archive owner to ${REGISTRY_OWNER_ROLE_NAME};
+
+        -- grants
+        grant usage on schema archive to public;
+
+        EOF
+          kubectl cp "${CLEANUP_REGISTRY_SQL}" --container database \
+            "${ANALYTICAL_POD_NAME}":/tmp/
+          kubectl cp "${CLEANUP_REGISTRY_SQL}" --container database \
+            "${OPERATIONAL_POD_NAME}":/tmp/
+          echo "[INFO] Sql script ${CLEANUP_REGISTRY_SQL} has been successfully created"
+        }
+
+        function create_cleanup_process_history_sql_script() {
+          echo "[INFO] Creating sql script - ${CLEANUP_PROCESS_HISTORY_SQL}..."
+          cat <<EOF > "${CLEANUP_PROCESS_HISTORY_SQL}"
+        -- search for process_history DB
+        select coalesce(max(datname), '') as db
+        from pg_database
+        where datname = 'process_history'
+        \gset
+        -- if we found process_history DB then connect to it, otherwise stay in current DB
+        \c :db
+
+        do '
+        begin
+        -- check if we connected to process_history DB
+        if not exists(select where current_database() = ''process_history'') then
+            return;
+            end if;
+        -- clean table bpm_history_process
+        truncate table only bpm_history_process;
+        -- clean table bpm_history_task
+        truncate table only bpm_history_task;
+        end
+        ';
+        EOF
+          kubectl cp "${CLEANUP_PROCESS_HISTORY_SQL}" --container database \
+            "${ANALYTICAL_POD_NAME}":/tmp/
+          kubectl cp "${CLEANUP_PROCESS_HISTORY_SQL}" --container database \
+            "${OPERATIONAL_POD_NAME}":/tmp/
+          echo "[INFO] Sql script ${CLEANUP_PROCESS_HISTORY_SQL} has been successfully created"
+        }
+
+        function create_cleanup_camunda_sql_script() {
+          echo "[INFO] Creating sql script - ${CLEANUP_CAMUNDA_SQL}..."
+          cat <<EOF > "${CLEANUP_CAMUNDA_SQL}"
+        \c camunda
+
+        --truncate all tables in camunda db except mentioned in citus liquibase scripts
+        select 'TRUNCATE' ||' '||table_name ||' '||'CASCADE'  from information_schema.tables
+            where table_schema = 'public'
+                and table_type = 'BASE TABLE'
+                and table_name not in
+                    ('act_ge_property', 'act_ge_schema_log', 'ddm_db_changelog', 'ddm_db_changelog_lock')
+                and current_database() = 'camunda'
+        \gexec
+        EOF
+          kubectl cp "${CLEANUP_CAMUNDA_SQL}" --container database \
+            "${ANALYTICAL_POD_NAME}":/tmp/
+          kubectl cp "${CLEANUP_CAMUNDA_SQL}" --container database \
+            "${OPERATIONAL_POD_NAME}":/tmp/
+          echo "[INFO] Sql script ${CLEANUP_CAMUNDA_SQL} has been successfully created"
+        }
+
+        function create_cleanup_notifications_sql_script() {
+          echo "[INFO] Creating sql script - ${CLEANUP_NOTIFICATIONS_SQL}..."
+          cat <<EOF > "${CLEANUP_NOTIFICATIONS_SQL}"
+        \c notifications
+
+        --truncate table notification_template in notifications db
+        truncate table notification_template cascade;
+        --truncate table inbox_notification in notifications db
+        truncate table inbox_notification;
+
+        \gexec
+        EOF
+          kubectl cp "${CLEANUP_NOTIFICATIONS_SQL}" --container database \
+            "${ANALYTICAL_POD_NAME}":/tmp/
+          kubectl cp "${CLEANUP_NOTIFICATIONS_SQL}" --container database \
+            "${OPERATIONAL_POD_NAME}":/tmp/
+          echo "[INFO] Sql script ${CLEANUP_NOTIFICATIONS_SQL} has been successfully created"
+        }
+
+        function create_cleanup_excerpt_sql_script() {
+          echo "[INFO] Creating sql script - ${CLEANUP_EXCERPT_SQL}..."
+          cat <<EOF > "${CLEANUP_EXCERPT_SQL}"
+        \c excerpt
+        -- clean table excerpt_template
+        truncate table only excerpt_template;
+
+        -- clean table excerpt_record
+        truncate table only excerpt_record;
+        EOF
+          kubectl cp "${CLEANUP_EXCERPT_SQL}" --container database \
+            "${ANALYTICAL_POD_NAME}":/tmp/
+          kubectl cp "${CLEANUP_EXCERPT_SQL}" --container database \
+            "${OPERATIONAL_POD_NAME}":/tmp/
+          echo "[INFO] Sql script ${CLEANUP_EXCERPT_SQL} has been successfully created"
+        }
+
+        function delete_analytical_subscription() {
+          echo "[INFO] Obtaining the subscription connection settings..."
+          SUBSCRIPTION_CONNECTION_INFO=$(
+            kubectl exec "${ANALYTICAL_POD_NAME}" -c database -- \
+              psql registry -U "${analytical_pg_user}" -t -c \
+              "select subconninfo from pg_subscription where subname = 'operational_sub';"
+          )
+          echo "[INFO] Subscription connection settings has been successfully obtained"
+          echo "[INFO] Deleting the analytical subscription..."
+          kubectl exec "${ANALYTICAL_POD_NAME}" -c database -- \
+            psql registry -U "${analytical_pg_user}" -t -c \
+            "DROP SUBSCRIPTION operational_sub;"
+          echo "[INFO] Analytical subscription has been successfully deleted"
+        }
+
+        function create_analytical_subscription() {
+           echo "[INFO] Subscription doesn't exist. Configuring data for subscription creation..."
+          local operational_password operational_port
+          operational_password=$(
+            kubectl get secret "${operational_cluster_secret}" \
+              --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+          operational_port=$(
+            kubectl get secret "${operational_cluster_secret}" \
+              --template='{{ "{{" }} .data.port | base64decode {{ "}}" }}'
+          )
+          SUBSCRIPTION_CONNECTION_INFO="dbname=registry host=operational-primary user=${operational_pg_user} password=${operational_password} port=${operational_port}"
+           echo "[INFO] Subscription's data has been successfully created"
+        }
+
+        function get_analytical_subscription() {
+          local subscription
+          subscription=$(
+            kubectl exec "${ANALYTICAL_POD_NAME}" -c database -- \
+              psql registry -U "${analytical_pg_user}" -t -c \
+              "select 1 from pg_subscription where subname = 'operational_sub';"
+          )
+          if [[ -n "${subscription}" ]]; then
+            delete_analytical_subscription
+          else
+            create_analytical_subscription operational_pg_user
+          fi
+        }
+
+        function cleanup_postgres_database() {
+          local replicas deployments_names deployment_name analytical_cluster_secret_name \
+            operational_cluster_secret analytical_pg_user analytical_system_roles \
+            analytical_roles_to_delete
+          analytical_cluster_secret_name="analytical-pguser-postgres"
+          operational_cluster_secret="operational-pguser-postgres"
+          analytical_pg_user=$(
+            kubectl get secret "${analytical_cluster_secret_name}" \
+              --template='{{ "{{" }} .data.user | base64decode {{ "}}" }}'
+          )
+          operational_pg_user=$(
+            kubectl get secret "${operational_cluster_secret}" \
+              --template='{{ "{{" }} .data.user | base64decode {{ "}}" }}'
+          )
+          deployments_names=("bpms" "business-process-administration-portal")
+
+          for deployment_name in "${deployments_names[@]}"; do
+            replicas=0
+            scale_deployments replicas deployment_name
+          done
+
+          create_cleanup_registry_database_sql_script
+          create_cleanup_process_history_sql_script
+          create_cleanup_camunda_sql_script
+          create_cleanup_notifications_sql_script
+          create_cleanup_excerpt_sql_script
+          get_analytical_subscription operational_pg_user
+
+          echo "[INFO] Cleaning registry DB on analytical cluster"
+          kubectl exec "${ANALYTICAL_POD_NAME}" -c database -- bash -c \
+            "psql -U ${analytical_pg_user} -f /tmp/${CLEANUP_REGISTRY_SQL} -d registry"
+
+          echo "[INFO] Cleaning registry DB on operational cluster"
+          kubectl exec "${OPERATIONAL_POD_NAME}" -c database -- bash -c \
+            "psql -U ${operational_pg_user} -f /tmp/${CLEANUP_REGISTRY_SQL} -d registry"
+
+          echo "[INFO] Recreating a subscription on an analytical instance"
+          kubectl exec "${ANALYTICAL_POD_NAME}" -c database -- \
+            psql registry -U "${analytical_pg_user}" -t -c \
+            "CREATE SUBSCRIPTION operational_sub CONNECTION '${SUBSCRIPTION_CONNECTION_INFO}' PUBLICATION analytical_pub WITH(create_slot=false,slot_name=operational_sub);"
+
+          echo "[INFO] Cleaning process_history DB on operational cluster"
+          kubectl exec "${OPERATIONAL_POD_NAME}" -c database -- bash -c \
+            "psql -U ${operational_pg_user} -f /tmp/${CLEANUP_PROCESS_HISTORY_SQL}"
+
+          echo "[INFO] Cleaning camunda DB on operational cluster"
+          kubectl exec "${OPERATIONAL_POD_NAME}" -c database -- bash -c \
+            "psql -U ${operational_pg_user} -f /tmp/${CLEANUP_CAMUNDA_SQL}"
+
+          echo "[INFO] Cleaning notifications DB on operational cluster"
+          kubectl exec "${OPERATIONAL_POD_NAME}" -c database -- bash -c \
+            "psql -U ${operational_pg_user} -f /tmp/${CLEANUP_NOTIFICATIONS_SQL}"
+
+          echo "[INFO] Cleaning excerpt_template table in excerpt DB on operational cluster"
+          kubectl exec "${OPERATIONAL_POD_NAME}" -c database -- bash -c \
+            "psql -U ${operational_pg_user} -f /tmp/${CLEANUP_EXCERPT_SQL}"
+
+          for deployment_name in "${deployments_names[@]}"; do
+            replicas=1
+            scale_deployments replicas deployment_name
+          done
+
+          mapfile -t roles < <(
+            helm get values registry-postgres --all \
+            | yq -r '.postgresCluster.secrets.citusRolesSecrets | .. | select(tag == "!!str" and contains("analytics_"))'
+          )
+          analytical_system_roles=$(printf "'%s'," "${roles[@]}")
+          analytical_system_roles=${analytical_system_roles%,}
+
+          mapfile -t roles_to_delete < <(
+            kubectl exec "${ANALYTICAL_POD_NAME}" -c database -- \
+              psql registry -U "${analytical_pg_user}" -t -c \
+              "SELECT rolname FROM pg_roles WHERE rolname LIKE 'analytics_%' AND rolname not in (${analytical_system_roles});"
+          )
+
+          analytical_roles_to_delete+=("${roles_to_delete[@]}")
+          for analytical_role_to_delete in "${analytical_roles_to_delete[@]}"; do
+            analytical_role_to_delete=$(
+              echo "${analytical_role_to_delete}" \
+              | awk '{$1=$1; print}'
+            )
+            if [[ -n "${analytical_role_to_delete}" ]]; then
+              echo "[INFO] Deleting analytic role - ${analytical_role_to_delete}..."
+              kubectl exec "${ANALYTICAL_POD_NAME}" -c database -- \
+                psql registry -U "${analytical_pg_user}" -t -c \
+                "call p_delete_analytics_user('${analytical_role_to_delete}')"
+              echo "[INFO] Analytic role ${analytical_role_to_delete} has been successfully deleted"
+            fi
+          done
+        }
+
+        function main() {
+          cleanup_postgres_database
+        }
+
+        main "$@"
+{{- end }}

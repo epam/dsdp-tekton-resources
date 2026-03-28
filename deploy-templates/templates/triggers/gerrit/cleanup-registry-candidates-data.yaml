@@ -1,0 +1,18 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: cleanup-version-candidates-data
+spec:
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1beta1
+      kind: PipelineRun
+      metadata:
+        generateName: cleanup-version-candidates-data-run-
+      spec:
+        pipelineRef:
+          name: cleanup-version-candidates-data
+        workspaces:
+          - name: source
+            emptyDir: {}
+{{- end }}

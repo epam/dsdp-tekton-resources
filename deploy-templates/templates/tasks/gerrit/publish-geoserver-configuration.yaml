@@ -1,0 +1,212 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: publish-geoserver-configuration
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to push configuration to GeoServer.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to push configuration to GeoServer.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+  steps:
+    - name: publish-geoserver-configuration
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GERRIT_PROJECT
+          value: $(params.gerrit_project)
+      script: |
+        #!/bin/bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        STAGE_FOLDER_NAME="data-model"
+        STAGE_NAME="publish-geoserver-configuration"
+
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+
+        GEOSERVER_PUBLISHER_JAR="/utilities/geoserver-publisher/geoserver-publisher.jar"
+        GEOSERVER_SERVICE_URL="http://officer-portal-geo-server:8080"
+
+        CLI_OPT="--file=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}"
+
+
+        readonly NAMESPACE STAGE_FOLDER_NAME STAGE_NAME REGISTRY_REGULATION_REPOSITORY_NAME REGISTRY_REGULATIONS_CLI_JAR \
+                 GEOSERVER_PUBLISHER_JAR GEOSERVER_SERVICE_URL CLI_OPT
+        declare DATABASE_HOST DATABASE_NAME DATABASE_PORT POSTGRES_USERNAME POSTGRES_PASSWORD GEOSERVER_PASSWORD GEOSERVER_USER
+
+        function init_default_values() {
+          local roles_secret_name operational_secret_name geoserver_secret_name
+
+          operational_secret_name="operational-pguser-postgres"
+          roles_secret_name="citus-roles-secrets"
+          geoserver_secret_name="geo-server-admin-secret"
+
+          DATABASE_HOST="operational-primary"
+          DATABASE_NAME="registry"
+          DATABASE_SCHEMA="registry"
+          DATABASE_PORT="5432"
+          GEOSERVER_USER="admin"
+          GEOSERVER_DB_USERNAME=$(
+            kubectl get secret "${roles_secret_name}" \
+              --template='{{ "{{" }} .data.geoserverRoleName | base64decode {{ "}}" }}'
+          )
+          GEOSERVER_DB_PASSWORD=$(
+            kubectl get secret "${roles_secret_name}" \
+              --template='{{ "{{" }} .data.geoserverRolePass | base64decode {{ "}}" }}'
+          )
+          POSTGRES_USERNAME=$(
+            kubectl get secret "${operational_secret_name}" \
+              --template='{{ "{{" }} .data.user | base64decode {{ "}}" }}'
+          )
+          POSTGRES_PASSWORD=$(
+            kubectl get secret "${operational_secret_name}" \
+              --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+          GEOSERVER_PASSWORD=$(
+            kubectl get secret "${geoserver_secret_name}" \
+              --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+        }
+
+        function check_secret_existence() {
+          local secret_name secrets_in_namespace
+
+          secret_name="geo-server-admin-secret"
+
+          secrets_in_namespace=$(kubectl get secrets 2>/dev/null)
+
+          if [[ "$secrets_in_namespace" == *"$secret_name"* ]]; then
+           echo true
+          else
+           echo false
+          fi
+        }
+
+        function clone_registry_regulations_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+
+        function run_geoserver_publisher() {
+          local debug_status settings_file
+          echo "[INFO] Publishing geoserver configuration"
+
+          settings_file="settings.yaml"
+          debug_status=""
+
+          if [ "${LOG_LEVEL}" == "DEBUG" ]
+          then
+            debug_status="1>&2"
+          fi
+
+          {
+            java -jar \
+            -DSTORE_DB_PASSWORD="${GEOSERVER_DB_PASSWORD}" \
+            -DSTORE_DB_USER="${GEOSERVER_DB_USERNAME}" \
+            -DDB_SCHEMA="${DATABASE_SCHEMA}" \
+            -DDB_HOST="${DATABASE_HOST}" \
+            -DDB_PORT="${DATABASE_PORT}" \
+            -DDB_NAME="${DATABASE_NAME}" \
+            -DGEOSERVER_LOGIN="${GEOSERVER_USER}" \
+            -DGEOSERVER_PASSWORD="${GEOSERVER_PASSWORD}" \
+            -DGEOSERVER_PUBLISHER_DB_PASSWORD="${POSTGRES_PASSWORD}" \
+            -DGEOSERVER_PUBLISHER_DB_USER="${POSTGRES_USERNAME}" \
+            -DGEOSERVER_URL="${GEOSERVER_SERVICE_URL}" \
+            "${GEOSERVER_PUBLISHER_JAR}" \
+            --settings-file="${settings_file}" \
+            ${debug_status}
+          } || {
+            echo "[ERROR] GeoServer configuration publishing failed"
+            exit 1
+          }
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        trap clean_files EXIT
+
+        function publish_geoserver_configuration() {
+          if [[ $(check_secret_existence) == "true" ]]; then
+            clone_registry_regulations_repository
+            pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+
+            echo "[INFO] Looking for the latest changes in ${STAGE_FOLDER_NAME} directory..."
+            if [[ "$(is_stage_state_changed)" == "true" ]]; then
+              init_default_values
+              run_geoserver_publisher
+              save_stage_state
+            elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+              echo "[INFO] Skipping ${STAGE_NAME} stage due to no changes"
+            else
+              echo "[ERROR] Filed to retrieve ${STAGE_NAME} stage status" >&2
+              exit 1
+            fi
+
+            popd >/dev/null || exit 1
+          else
+            echo "[INFO] Skipping ${STAGE_NAME} stage. GeoServer not deployed."
+          fi
+        }
+
+        function main() {
+          publish_geoserver_configuration
+        }
+
+        main "$@"
+{{- end }}

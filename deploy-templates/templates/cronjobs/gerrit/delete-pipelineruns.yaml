@@ -1,0 +1,47 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+{{- $allPipelines := .Values.pipelines }}
+{{- range .Values.dataServices }}
+{{- $pipelineName := printf "%s-build-image" . }}
+{{- $allPipelines = set $allPipelines $pipelineName dict -}}
+{{- end }}
+{{- range $pipelineName, $pipeline := $allPipelines }}
+
+---
+kind: CronJob
+apiVersion: batch/v1
+metadata:
+  name: del-{{ $pipelineName }}-prs
+  namespace:  {{ $.Release.Namespace }}
+  labels:
+    {{- include "tekton-resources.labels" $ | nindent 4 }}
+spec:
+  schedule: 0 17 * * 1-5
+  {{- with $.Values.global.timeZone }}
+  timeZone: {{ . }}
+  {{- end }}
+  successfulJobsHistoryLimit: {{ $pipeline.successfulJobsHistoryLimit | default "1"}}
+  failedJobsHistoryLimit: {{ $pipeline.failedJobsHistoryLimit | default "1"}}
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: tekton
+            collect.logs: plain-text
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: pipeline
+          containers:
+            - name: del-{{ $pipelineName }}-prs
+              image: '{{ template "pipeline.agent.alpine" $ }}'
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  TO_DELETE="$(kubectl get pipelineruns --selector=tekton.dev/pipeline="{{ $pipelineName }}" -o jsonpath='{range .items[?(@.status.completionTime)]}{.status.completionTime}{" "}{.metadata.name}{"\n"}{end}' | sort | head -n -${NUM_TO_KEEP} | awk '{print $2}')"
+                  test -n "$TO_DELETE" && kubectl delete pipelinerun ${TO_DELETE} || true
+              env:
+                - name: NUM_TO_KEEP
+                  value: '{{ $pipeline.numPipelineRunsToKeep | default "3"}}'
+  {{- end }}
+{{- end }}

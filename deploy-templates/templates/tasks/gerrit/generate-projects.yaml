@@ -1,0 +1,193 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: generate-projects
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to generate data services.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to generate data services.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+  steps:
+    - name: generate-projects
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GERRIT_PROJECT
+          value: $(params.gerrit_project)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        DATA_COMPONENTS=("model" "rest-api" "soap-api")
+        GERRIT_HOST=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+        GERRIT_SSH_PORT=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+        GERRIT_SSH_SECRET_NAME="gerrit-ciuser-sshkey"
+        GERRIT_USERNAME=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+
+        readonly DATA_COMPONENTS GERRIT_HOST GERRIT_SSH_PORT GERRIT_SSH_SECRET_NAME \
+                 GERRIT_USERNAME REGISTRY_REGULATION_REPOSITORY_NAME
+
+        function clone_registry_repositories() {
+          local repositories
+          for comp in "${DATA_COMPONENTS[@]}"; do
+            repositories+=("registry-${comp}")
+          done
+          repositories+=("${REGISTRY_REGULATION_REPOSITORY_NAME}")
+
+          kubectl get secret "${GERRIT_SSH_SECRET_NAME}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' > "$(pwd)/id_rsa" \
+            && chmod 400 "$(pwd)/id_rsa"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa"
+          export GIT_SSH_COMMAND
+
+          for repository in "${repositories[@]}"; do
+            echo "[INFO] Cloning repository - ${repository}"
+            git clone "ssh://${GERRIT_USERNAME}@${GERRIT_HOST}:${GERRIT_SSH_PORT}/${repository}"
+          done
+        }
+
+        function expose_search_condition() {
+          if grep -iRw "exposeSearchCondition" "data-model/" || true; then
+            echo "[INFO] The tag exposeSearchCondition presents in data-model"
+          else
+            echo "[INFO] Remove soap-api. No tag exposeSearchCondition in data-model"
+            for i in "${!DATA_COMPONENTS[@]}"; do
+                if [[ "${DATA_COMPONENTS[$i]}" == "soap-api" ]]; then
+                    unset 'DATA_COMPONENTS[i]'
+                fi
+            done
+          fi
+        }
+
+        function set_git_config() {
+          echo "[INFO] Setting git global config"
+          git config --global user.email "${GERRIT_USERNAME}@epam.com"
+          git config --global user.name "${GERRIT_USERNAME}"
+          git config --global push.default matching
+        }
+
+        function generate_data_components() {
+          local svc_gen_util_dir log_output version registry_values_file
+          svc_gen_util_dir="/utilities/service-generation-utility/service-generation-utility.jar"
+          registry_values_file="registry-values.yaml"
+
+          operational_secret_name="operational-pguser-postgres"
+          operational_pg_user=$(
+            kubectl get secret "${operational_secret_name}" \
+              --template='{{ "{{" }} .data.user | base64decode {{ "}}" }}'
+          )
+          operational_pg_password=$(
+            kubectl get secret "${operational_secret_name}" \
+              --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+
+          echo "[INFO] Generating data services"
+
+          log_output=""
+          helm get values registry-configuration | tail -n +2 > "${REGISTRY_REGULATION_REPOSITORY_NAME}/${registry_values_file}"
+          if [[ "${LOG_LEVEL}" == "debug" ]]; then
+            log_output="1>&2"
+          fi
+          mkdir ./generated
+          pushd ./generated
+          for data_component in "${DATA_COMPONENTS[@]}"; do
+            {
+            java -jar \
+            -DPOSTGRES_PASSWORD="${operational_pg_password}" \
+            -DPOSTGRES_USER="${operational_pg_user}" \
+            -DDB_NAME="registry" \
+            -DDB_URL="operational-primary" \
+            -DDB_PORT="5432" \
+            -Dsettings="$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/settings.yaml" \
+            -DPLATFORM_VALUES_PATH="$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/${registry_values_file}" \
+            "${svc_gen_util_dir}" \
+            "--module=${data_component}" \
+            "${log_output}"
+          } || {
+              echo "[ERROR] Failed to generate registry-${data_component} component"
+              exit 1
+          }
+          done
+          echo "[INFO] registry-${data_component} component has been successfully generated"
+          popd
+        }
+
+        function push_generated_services() {
+          local version
+          set_git_config
+          for data_component in "${DATA_COMPONENTS[@]}"; do
+            echo "[INFO] Pushing generated registry-${data_component} code..."
+            pushd "registry-${data_component}" >/dev/null || exit 1
+            rm -rf deploy-templates
+            cp -R ../generated/"${data_component}"/* ./
+            if [[ "${data_component}" != "model" ]]; then
+              version=$(kubectl get codebase "registry-${data_component}" -o jsonpath='{.spec.versioning.startFrom}')
+              xml edit --inplace --update "//_:project/_:version" \
+                --value "${version}" pom.xml
+              version=$(kubectl get codebase registry-model -o jsonpath='{.spec.versioning.startFrom}')
+              xml edit --inplace --update "//_:project/_:dependencies/_:dependency[2]/_:version" \
+                --value "${version}" pom.xml
+
+              yq write --inplace deploy-templates/Chart.yaml appVersion "${version}"
+              yq write --inplace deploy-templates/Chart.yaml version "${version}"
+            else
+              xml edit --inplace --update "//_:project/_:version" \
+                --value "0.0.1" pom.xml
+            fi
+            git add -A \
+            && git commit -m "Service generated" \
+            && git push origin master
+
+            popd >/dev/null || exit 1
+            echo "[INFO] registry-${data_component} code has been successfully pushed."
+          done
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          for data_component in "${DATA_COMPONENTS[@]}"; do
+            rm -rf "registry-${data_component}"
+          done
+          rm -rf ./generated
+          rm -f id_rsa
+        }
+
+        trap clean_files EXIT
+
+        function generate_projects() {
+          clone_registry_repositories
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+          expose_search_condition
+          popd > /dev/null || exit 1
+          generate_data_components
+          push_generated_services
+        }
+
+        function main() {
+          generate_projects
+        }
+
+        main "$@"
+{{- end }}

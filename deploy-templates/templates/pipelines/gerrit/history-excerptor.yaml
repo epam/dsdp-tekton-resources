@@ -1,0 +1,43 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: history-excerptor
+spec:
+  description: >-
+    The following pipeline can be used for validation input data, history excerpts generation and uploading to nexus.
+  params:
+    - default: info
+      description: info or debug.
+      name: log_level
+      type: string
+    - name: table_name
+      type: string
+    - name: uuid
+      type: string
+  tasks:
+    - name: history-excerptor-input-data-validation
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: table_name
+          value: $(params.table_name)
+        - name: uuid
+          value: $(params.uuid)
+      taskRef:
+        kind: Task
+        name: history-excerptor-input-data-validation
+    - name: history-excerptor-report-generation
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: table_name
+          value: $(params.table_name)
+        - name: uuid
+          value: $(params.uuid)
+      runAfter:
+        - history-excerptor-input-data-validation
+      taskRef:
+        kind: Task
+        name: history-excerptor-report-generation
+{{- end }}

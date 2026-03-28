@@ -1,0 +1,26 @@
+{{- if .Values.dashboard.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: tekton-dashboard
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    konghq.com/preserve-host: 'false'
+    konghq.com/protocols: 'http,https'
+    konghq.com/strip-path: 'true'
+  labels:
+    {{- include "tekton-dashboard.labels" . | nindent 4 }}
+spec:
+  ingressClassName: kong-admin-tools
+  rules:
+    - host: {{ template "admin-tools.hostname" . }}
+      http:
+        paths:
+          - path: /{{ .Values.dashboard.basePath }}
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: tekton-dashboard
+                port:
+                  name: http
+{{- end }}

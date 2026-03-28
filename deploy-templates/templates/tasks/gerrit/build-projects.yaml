@@ -1,0 +1,143 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: build-projects
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to build data components.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to build data components.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+  steps:
+    - name: build-projects
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GERRIT_PROJECT
+          value: $(params.gerrit_project)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+
+        data_component_type=("soap-api" "rest-api")
+
+        declare REGISTRY_REGULATION_REPOSITORY_NAME
+        declare -a data_component_type
+
+        function clone_registry_regulations_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        function delete_build_config() {
+          local build_config_name is_build_config_exists
+
+          build_config_name="${component_name}-master"
+          is_build_config_exists=$(kubectl get buildconfig "${build_config_name}" --ignore-not-found)
+          is_build_config_exists=$(echo "${is_build_config_exists}" | tr -d ' ')
+          if [[ "${is_build_config_exists}" != "" ]]; then
+            echo "[INFO] Deleting BuildConfig - ${build_config_name}"
+            kubectl delete buildconfig "${build_config_name}" || true
+          else
+            echo "[INFO] There is no buildconfig - ${build_config_name}"
+          fi
+        }
+
+        function trigger_component_build_pipeline() {
+          if tkn pipeline start "${component_name}-build-image" \
+            --showlog \
+            --exit-with-pipelinerun-error \
+            --workspace name=source,emptyDir="" \
+            --use-param-defaults; then
+            echo "[INFO] Pipeline ${component_name}-build-image has been succeeded!"
+          else
+            echo "[ERROR] Pipeline ${component_name}-build-image has been failed!" >&2
+            exit 1
+          fi
+        }
+
+        function expose_search_condition() {
+          if grep -iRw "exposeSearchCondition" "data-model/" || true; then
+            echo "[INFO] The tag exposeSearchCondition presents in data-model"
+          else
+            echo "[INFO] Remove soap-api. No tag exposeSearchCondition in data-model"
+            for i in "${!data_component_type[@]}"; do
+                if [[ "${data_component_type[$i]}" == "soap-api" ]]; then
+                    unset 'data_component_type[i]'
+                fi
+            done
+          fi
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        trap clean_files EXIT
+
+        function build_component(){
+              echo "[INFO] Building component - ${component_name}"
+              delete_build_config component_name
+              trigger_component_build_pipeline component_name
+        }
+
+        function build_components() {
+          local component_name
+
+          clone_registry_regulations_repository
+
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+          expose_search_condition
+          popd > /dev/null || exit 1
+
+          component_name="registry-model"
+          build_component component_name
+
+          for component in "${data_component_type[@]}";do
+            component_name="registry-${component}"
+          (
+            build_component component_name
+          ) &
+          done
+          wait
+        }
+
+        function main() {
+          build_components
+        }
+
+        main "$@"
+{{- end }}

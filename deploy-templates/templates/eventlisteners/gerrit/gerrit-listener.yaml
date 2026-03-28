@@ -1,0 +1,48 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: gerrit-listener
+spec:
+  resources:
+    kubernetesResource:
+      spec:
+        template:
+          metadata:
+            labels:
+              app: tekton
+  serviceAccountName: pipeline
+  triggers:
+    - bindings:
+        - kind: TriggerBinding
+          ref: gerrit-binding
+      interceptors:
+        - params:
+            - name: filter
+              value: "body.change.status in ['NEW'] && (!('private' in body.change) || body.change.private == false)"
+          ref:
+            kind: ClusterInterceptor
+            name: cel
+        - ref:
+            kind: ClusterInterceptor
+            name: cel
+      name: gerrit-listener
+      template:
+        ref: gerrit-review-template
+    - bindings:
+        - kind: TriggerBinding
+          ref: gerrit-binding
+      interceptors:
+        - params:
+            - name: filter
+              value: "body.change.status in ['MERGED']"
+          ref:
+            kind: ClusterInterceptor
+            name: cel
+        - ref:
+            kind: ClusterInterceptor
+            name: cel
+      name: gerrit-listener
+      template:
+        ref: gerrit-build-template
+{{- end }}

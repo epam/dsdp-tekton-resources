@@ -1,0 +1,181 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: build-image
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to build docker image from
+    dockerfile for data-services.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to work with files while build
+        image for data services.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: component_name
+      description: name of data service.
+      type: string
+  steps:
+    - name: build-image
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: COMPONENT_NAME
+          value: $(params.component_name)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        ARTIFACTS_STORAGE=$(helm get values registry-configuration \
+          | grep 'artifactsStorage: ' | awk '{print $2}')
+
+        declare NEXUS_BASE_URL NEXUS_CI_USER_USERNAME NEXUS_CI_USER_SECRET \
+          NEXUS_CI_USER_PASSWORD DOCKER_REGISTRY NEXUS_PUSH_URL MVN_COMMAND \
+          PROXY_HOST BUILD_CONFIG_NAME REGISTRY_NEXUS_REPO_NAME \
+          PUSH_SECRET GLOBAL_NEXUS_NAMESPACE
+        readonly NAMESPACE ARTIFACTS_STORAGE
+
+        function clone_data_component_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_username gerrit_ssh_secret_name
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          echo "[INFO] Cloning ${COMPONENT_NAME} repository"
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' > ./id_rsa \
+            && chmod 400 ./id_rsa
+
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i ./id_rsa" \
+          git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${COMPONENT_NAME}"
+        }
+
+        function init_registry_nexus_vars() {
+          echo "[INFO] Init registry nexus vars"
+          NEXUS_CI_USER_SECRET="nexus-ci.user"
+          NEXUS_BASE_URL="http://nexus:8081/nexus"
+          NEXUS_CI_USER_USERNAME=$(kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+            --template='{{ "{{" }} .data.username | base64decode {{ "}}" }}'
+          )
+          NEXUS_CI_USER_PASSWORD=$(kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+            --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+          DOCKER_REGISTRY=$(kubectl get edpcomponent docker-registry -o jsonpath='{.spec.url}')
+          MVN_COMMAND="deploy"
+          PROXY_HOST=$(kubectl get edpcomponent docker-proxy-registry -o jsonpath='{.spec.url}')
+          REGISTRY_NEXUS_REPO_NAME="edp-maven-releases"
+          PUSH_SECRET="nexus-docker-registry-namespaced"
+          GLOBAL_NEXUS_NAMESPACE=$(kubectl get configmap registry-pipeline-stage-name -o jsonpath='{.data.edpProject}')
+        }
+
+        function init_platform_nexus_vars() {
+          echo "[INFO] Init platform nexus vars"
+          NEXUS_CI_USER_SECRET="nexus-admin-${NAMESPACE}"
+          NEXUS_BASE_URL="http://nexus.control-plane-nexus.svc:8081/nexus"
+          NEXUS_CI_USER_USERNAME=$(kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+            --template='{{ "{{" }} .data.username | base64decode {{ "}}" }}'
+          )
+          NEXUS_CI_USER_PASSWORD=$(kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+            --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+          DOCKER_REGISTRY="docker-registry.control-plane-nexus.svc:5000/registries"
+          MVN_COMMAND="package"
+          PROXY_HOST="docker-registry.control-plane-nexus.svc:5004"
+          REGISTRY_NEXUS_REPO_NAME="${NAMESPACE}"
+          PUSH_SECRET="platform-nexus-docker-registry-namespaced"
+          GLOBAL_NEXUS_NAMESPACE=$(kubectl get configmap registry-pipeline-stage-name -o jsonpath='{.data.edpProject}')
+        }
+
+        function get_version() {
+          local version image_version formatted_version
+          echo "[INFO] Get version from pom.xml"
+          if [[ "${COMPONENT_NAME}" == "registry-model" ]]; then
+            version=$(grep "<version>" "${COMPONENT_NAME}/pom.xml" \
+              | awk 'NR==1{print $1}' | cut -d '>' -f2 | cut -d '<' -f1)
+          else
+            version=$(grep "<version>" "${COMPONENT_NAME}/pom.xml" \
+              | awk 'NR==2{print $1}' | cut -d '>' -f2 | cut -d '<' -f1)
+          fi
+          image_version=$(kubectl get codebase "${COMPONENT_NAME}" -o jsonpath='{.spec.versioning.startFrom}')
+          formatted_version="${image_version//\./-}"
+          NEXUS_PUSH_URL="${DOCKER_REGISTRY}/${NAMESPACE}/${COMPONENT_NAME}-master-${formatted_version}:${version}"
+        }
+
+        function update_dockerfile() {
+          echo "[INFO] Updating dockerfile"
+
+          declare -A variables=(
+              ["dockerProxyRegistry"]="${PROXY_HOST}"
+              ["globalNexusNamespace"]="${GLOBAL_NEXUS_NAMESPACE}"
+              ["mvnCommand"]="${MVN_COMMAND}"
+              ["nexusBaseUrl"]="${NEXUS_BASE_URL}"
+              ["registryNexusRepoName"]="${REGISTRY_NEXUS_REPO_NAME}"
+          )
+
+          for variable in "${!variables[@]}"; do
+            sed -i \
+              "s|\${$variable}|${variables[$variable]}|g" \
+              "${COMPONENT_NAME}/Dockerfile"
+          done
+          sed -i 's/\\\$/$/g' "${COMPONENT_NAME}"/Dockerfile
+        }
+
+        function create_build_config() {
+          echo "[INFO] Creating build config ${BUILD_CONFIG_NAME}"
+          oc new-build --name "${BUILD_CONFIG_NAME}" \
+            --binary=true --to-docker=true --to="${NEXUS_PUSH_URL}" \
+            --push-secret="${PUSH_SECRET}" \
+            --build-arg=NEXUS_USR="${NEXUS_CI_USER_USERNAME}" \
+            --build-arg=NEXUS_PASS="${NEXUS_CI_USER_PASSWORD}"
+        }
+
+        function build_dockerfile() {
+          echo "[INFO] Build ${COMPONENT_NAME} dockerfile"
+          BUILD_CONFIG_NAME="${COMPONENT_NAME}-master"
+          if ! kubectl get buildconfig "${BUILD_CONFIG_NAME}" &>/dev/null; then
+            create_build_config
+          else
+            echo "[INFO] Updating build config ${BUILD_CONFIG_NAME}"
+            kubectl patch buildconfig "${BUILD_CONFIG_NAME}" --type=merge -p "{\"spec\":{\"output\":{\"to\":{\"name\":\"${NEXUS_PUSH_URL}\"}}}}"
+          fi
+          echo "[INFO] Start build of ${BUILD_CONFIG_NAME} image"
+          pushd "${COMPONENT_NAME}" >/dev/null || exit 1
+          tar -cf "${COMPONENT_NAME}.tar" Dockerfile src pom.xml settings.xml
+          oc start-build "${BUILD_CONFIG_NAME}" --from-archive="${COMPONENT_NAME}.tar" --wait=true
+          popd >/dev/null || exit 1
+          rm -rf "${COMPONENT_NAME}"
+        }
+
+        function build_image() {
+          if [[ "${ARTIFACTS_STORAGE}" == "registry" ]]; then
+            init_registry_nexus_vars
+          else
+            init_platform_nexus_vars
+          fi
+          clone_data_component_repository
+          get_version
+          update_dockerfile
+          build_dockerfile
+        }
+
+        function main() {
+          build_image
+        }
+
+        main "$@"
+{{- end }}

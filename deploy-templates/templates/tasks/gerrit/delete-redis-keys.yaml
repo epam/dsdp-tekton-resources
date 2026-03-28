@@ -1,0 +1,74 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: delete-redis-keys
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to delete keys from the Redis.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to delete keys from the Redis.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: delete-redis-keys
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        function delete_redis_keys() {
+          local redis_password_secret_name redis_password redis_statefulset_name \
+            redis_statefulset_pod_count redis_pod_count redis_role
+          redis_password_secret_name="redis-auth"
+          redis_password=$(
+            kubectl get secret "${redis_password_secret_name}" \
+              --template '{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+          redis_statefulset_name="rfr-redis-sentinel"
+          redis_statefulset_pod_count=$(
+            kubectl get statefulset "${redis_statefulset_name}" \
+              -o jsonpath='{.spec.replicas}'
+          )
+          redis_pod_count=0
+          while [[ ${redis_pod_count} -lt ${redis_statefulset_pod_count} ]]; do
+            redis_role=$(
+              kubectl exec "${redis_statefulset_name}-${redis_pod_count}" -c redis -- sh -c \
+                "export REDISCLI_AUTH=${redis_password}; redis-cli info | grep 'role' | cut -d: -f2"
+            )
+            if [[ "${redis_role}" == *"master"* ]]; then
+              echo "[INFO] Redis master pod is ${redis_statefulset_name}-${redis_pod_count}"
+              echo "[INFO] Deleting keys from the Redis..."
+              kubectl exec "${redis_statefulset_name}-${redis_pod_count}" -c redis -- sh -c \
+                "export REDISCLI_AUTH=${redis_password}; redis-cli flushall"
+              echo "[INFO] All keys are deleted from the Redis"
+              break
+            fi
+            redis_pod_count=$(( redis_pod_count + 1 ))
+          done
+        }
+
+        function main() {
+          delete_redis_keys
+        }
+
+        main "$@"
+{{- end }}

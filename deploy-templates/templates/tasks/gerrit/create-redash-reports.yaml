@@ -1,0 +1,182 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: create-redash-reports
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to create reports in Redash.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to create reports in Redash.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+  steps:
+    - name: create-redash-reports
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GERRIT_PROJECT
+          value: $(params.gerrit_project)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        STAGE_NAME="create-redash-reports"
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+        STAGE_FOLDER_NAME="reports"
+        CLI_OPT="--file=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}"
+        REDASH_PUBLISHER_JAR="/utilities/report-publisher/report-publisher.jar"
+        REGISTRY_REGULATION_DIR="$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+
+        declare CLUSTER_SECRET_NAME DATABASE_HOST DATABASE_NAME DATABASE_PORT \
+          DATABASE_USERNAME DATABASE_PASSWORD
+        readonly REDASH_PUBLISHER_JAR STAGE_NAME CLI_OPT REGISTRY_REGULATION_REPOSITORY_NAME REGISTRY_REGULATION_DIR
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]')
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function clone_registry_regulations_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i ./id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        function init_default_values() {
+          CLUSTER_SECRET_NAME="operational-pguser-postgres"
+          DATABASE_HOST="operational-primary"
+          DATABASE_NAME="registry"
+          DATABASE_PORT="5432"
+          DATABASE_USERNAME=$(
+            kubectl get secret "${CLUSTER_SECRET_NAME}" \
+              --template='{{ "{{" }} .data.user | base64decode {{ "}}" }}'
+          )
+          DATABASE_PASSWORD=$(
+            kubectl get secret "${CLUSTER_SECRET_NAME}" \
+              --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+        }
+
+        function exec_report_publisher() {
+          local command
+          command="java -jar ${redash_additional_jar_parameters}"
+
+          for key in "${!report_publisher_cmd_params[@]}"; do
+            command+=" -D${key}=${report_publisher_cmd_params[${key}]}"
+          done
+
+          command+=" ${REDASH_PUBLISHER_JAR} --reports"
+
+          bash -c "${command}"
+        }
+
+        function publish_reports() {
+          declare -A report_publisher_cmd_params
+          local redash_additional_jar_parameters \
+            redash_viewer_url redash_viewer_api_key roles_secret_name analytics_admin_role_pass \
+            audit_role_pass
+
+          roles_secret_name="citus-roles-secrets"
+          redash_additional_jar_parameters=""
+          analytics_admin_role_pass=$(
+            kubectl get secret ${roles_secret_name} \
+              --template='{{ "{{" }} .data.anAdmPass | base64decode {{ "}}" }}'
+          )
+          audit_role_pass=$(
+            kubectl get secret ${roles_secret_name} \
+              --template='{{ "{{" }} .data.anRolePass | base64decode {{ "}}" }}'
+          )
+          report_publisher_cmd_params=(
+            ["POSTGRES_USER"]="${DATABASE_USERNAME}"
+            ["POSTGRES_PASSWORD"]="${DATABASE_PASSWORD}"
+            ["DB_NAME"]="${DATABASE_NAME}"
+            ["DB_URL"]="${DATABASE_HOST}"
+            ["DB_PORT"]="${DATABASE_PORT}"
+            ["PWD_ADMIN"]="${analytics_admin_role_pass}"
+            ["PWD_AUDITOR"]="${audit_role_pass}"
+          )
+
+          for lang in $(helm get values registry-configuration | yq r - 'global.supportedLanguages[*]'); do
+            redash_viewer_url="http://redash-viewer-${lang}/reports/${lang}"
+            redash_viewer_api_key=$(
+              kubectl get secret redash-api-keys \
+                --template="{{ "{{" }}index .data \"viewer-api-key-${lang}\" | base64decode {{ "}}" }}"
+            )
+            redash_additional_jar_parameters+=" -Dredash.lang.${lang}.url=${redash_viewer_url}"
+            redash_additional_jar_parameters+=" -Dredash.lang.${lang}.api-key=${redash_viewer_api_key}"
+          done
+          echo "[INFO] Creating Redash reports..."
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+          exec_report_publisher redash_additional_jar_parameters report_publisher_cmd_params REDASH_PUBLISHER_JAR
+          popd >/dev/null || exit 1
+          echo "[INFO] Redash reports have been successfully created."
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_DIR}"
+        }
+
+        trap clean_files EXIT
+
+        function create_redash_reports() {
+          clone_registry_regulations_repository
+          if [[ "$(is_stage_state_changed)" = "true" ]]; then
+            init_default_values
+            publish_reports
+            save_stage_state
+           else
+             echo "[INFO] Skipping stage ${STAGE_NAME} due no changes"
+           fi
+        }
+
+        function main() {
+          create_redash_reports
+        }
+
+        main "$@"
+{{- end }}

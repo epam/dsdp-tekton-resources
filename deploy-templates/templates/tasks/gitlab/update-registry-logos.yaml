@@ -1,0 +1,193 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: update-registry-logos
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to update registry logos.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to update registry logos.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: update-registry-logos
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        STAGE_FOLDER_NAME="assets"
+        STAGE_NAME="update-registry-logos"
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+
+        declare CLI_OPT IFS
+        declare -A AUTH_CONFIG_PROPERTIES CONFIG_MAP_PROPERTIES
+        declare -a CHANGED_FILES
+        readonly NAMESPACE REGISTRY_REGULATION_REPOSITORY_NAME STAGE_FOLDER_NAME \
+          STAGE_NAME REGISTRY_REGULATIONS_CLI_JAR
+
+        function is_assets_dir_exists() {
+          if [[ -d "${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}" ]]; then
+            echo "[INFO] The directory ${STAGE_FOLDER_NAME} exists - OK"
+            return
+          else
+            echo "[ERROR] The directory ${STAGE_FOLDER_NAME} does not exist" >&2
+            exit 1
+          fi
+        }
+
+        function clone_registry_regulations_repository() {
+          local gitserver_name gitserver_user gitlab_host gitlab_token_secret_name \
+            gitlab_token registry_regulations_url_path
+          gitserver_name=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
+            -o jsonpath='{.spec.gitServer}'
+          )
+          gitserver_user=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitUser}')
+          gitlab_host=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitHost}')
+          gitlab_token_secret_name="ci-gitlab"
+          gitlab_token=$(kubectl get secret "${gitlab_token_secret_name}" \
+            --template='{{ "{{" }} .data.token | base64decode {{ "}}" }}'
+          )
+          registry_regulations_url_path=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
+            -o jsonpath='{.spec.gitUrlPath}'
+          )
+
+          # Clone the repository
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          git clone "https://${gitserver_user}:${gitlab_token}@${gitlab_host}${registry_regulations_url_path}.git"
+        }
+
+        function update_authenticator_config_properties() {
+          local authenticator_name cr_name authenticator_index_in_authflow
+          local -A auth_flows=(
+              ["citizen-portal-dso-citizen-auth-flow"]="ds-citizen-authenticator"
+              ["id-gov-ua-officer"]="id-gov-ua-officer-authenticator"
+              ["officer-portal-dso-officer-auth-flow"]="ds-officer-authenticator"
+          )
+
+          echo "[INFO] Updating keycloak params"
+          for key in "${!auth_flows[@]}"; do
+            cr_name="${key}"
+            authenticator_name="${auth_flows[${key}]}"
+            if kubectl get keycloakauthflows.v1.edp.epam.com "${cr_name}" >/dev/null 2>&1; then
+              authenticator_index_in_authflow=$(
+                kubectl get keycloakauthflows.v1.edp.epam.com "${cr_name}" -o json \
+                | jq '.spec.authenticationExecutions | map(.authenticator == "'"${authenticator_name}"'") | index(true)'
+              )
+              for property in "${!AUTH_CONFIG_PROPERTIES[@]}"; do
+                kubectl patch keycloakauthflows.v1.edp.epam.com "${cr_name}" --type='json' \
+                  --patch="[{'op': 'replace', 'path': '/spec/authenticationExecutions/${authenticator_index_in_authflow}/authenticatorConfig/config/${property}', 'value': '${AUTH_CONFIG_PROPERTIES[${property}]}'}]"
+              done
+            else
+              echo "[INFO] Skipping resource keycloakauthflows.v1.edp.epam.com ${cr_name} because it does not exist."
+            fi
+          done
+        }
+
+        function is_stage_state_changed() {
+          local -a all_changed_files
+
+          echo "[INFO] Checking if the stage status has changed since the previous run."
+          CLI_OPT="--file-detailed=$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/${STAGE_FOLDER_NAME}"
+          all_changed_files=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          IFS=',' read -r -a changed_files_array <<< "${all_changed_files}"
+          for file in "${changed_files_array[@]}"; do
+            if [[ "${file}" != *".gitignore"* ]]; then
+              CHANGED_FILES+=("${file}")
+            fi
+          done
+        }
+
+        function update_logos() {
+          local -A logo_properties=(
+            ["header-logo.svg"]="logoHeader"
+            ["loader-logo.svg"]="logoLoader"
+            ["favicon.png"]="logoFavicon"
+          )
+
+          echo "[INFO] Updating registry logos"
+          for file in "${CHANGED_FILES[@]}"; do
+            logo_file_name=$(basename "${file}")
+
+            if [[ "${!logo_properties[*]}" =~ ${logo_file_name} ]]; then
+              logo_file_encode=$(base64 < registry-regulations/"${file}" | tr -d '\n')
+              AUTH_CONFIG_PROPERTIES["${logo_properties["${logo_file_name}"]}"]="${logo_file_encode}"
+              CONFIG_MAP_PROPERTIES["${logo_file_name}"]="${logo_file_encode}"
+            fi
+          done
+
+          if [[ ${#CONFIG_MAP_PROPERTIES[@]} -eq 0 ]]; then
+            echo "[INFO] The logo files have not been changed"
+          else
+            echo "[INFO] The logo files have been changed"
+            if kubectl get configmap registry-logos >/dev/null 2>&1; then
+              for property in "${!CONFIG_MAP_PROPERTIES[@]}"; do
+                kubectl patch configmap registry-logos --type='json' \
+                  --patch="[{'op': 'replace', 'path': '/binaryData/${property}', 'value': '${CONFIG_MAP_PROPERTIES[${property}]}'}]"
+              done
+            else
+              echo "[INFO] Skipping resource configmap registry-logos because it does not exist"
+            fi
+            update_authenticator_config_properties
+          fi
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          CLI_OPT="--file-detailed=$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/${STAGE_FOLDER_NAME}"
+          java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          echo "[INFO] The new state of the ${STAGE_NAME} stage has been successfully saved"
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        trap clean_files EXIT
+
+        function update_registry_logos() {
+          clone_registry_regulations_repository
+          is_assets_dir_exists
+          is_stage_state_changed
+          if [[ -n "${CHANGED_FILES[*]}" ]]; then
+            update_logos
+            save_stage_state
+          else
+            echo "[INFO] Skipping stage ${STAGE_NAME} due to no changes"
+          fi
+        }
+
+        function main() {
+          update_registry_logos
+        }
+
+        main "$@"
+{{- end }}

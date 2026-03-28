@@ -1,0 +1,47 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: gerrit-review-template
+spec:
+  params:
+    - description: Gerrit project name
+      name: gerrit_project
+    - description: Gerrit PatchSet Reference in format "refs/changes/62/62/2"
+      name: gerrit_refspec
+    - description: Target branch of Merge Request
+      name: gerrit_branch
+    - description: Change number from Merge Request
+      name: gerrit_change_number
+    - description: Patchset number from Merge Request
+      name: gerrit_patchset_number
+    - description: Commit message
+      name: gerrit_commit_message
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1beta1
+      kind: PipelineRun
+      metadata:
+        generateName: $(tt.params.gerrit_project)-code-review-
+      spec:
+        params:
+          - name: triggered_by_gerrit_event
+            value: "true"
+          - name: gerrit_project
+            value: $(tt.params.gerrit_project)
+          - name: gerrit_refspec
+            value: $(tt.params.gerrit_refspec)
+          - name: gerrit_branch
+            value: $(tt.params.gerrit_branch)
+          - name: gerrit_change_number
+            value: $(tt.params.gerrit_change_number)
+          - name: gerrit_patchset_number
+            value: $(tt.params.gerrit_patchset_number)
+          - name: gerrit_commit_message
+            value: $(tt.params.gerrit_commit_message)
+        pipelineRef:
+          name: $(tt.params.gerrit_project)-code-review
+        timeout: 24h0m0s
+        workspaces:
+          - emptyDir: {}
+            name: source
+{{- end }}

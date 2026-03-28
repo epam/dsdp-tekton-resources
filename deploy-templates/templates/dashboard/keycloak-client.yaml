@@ -1,0 +1,21 @@
+{{- if .Values.dashboard.enabled}}
+apiVersion: v1.edp.epam.com/v1
+kind: KeycloakClient
+metadata:
+  name: tekton-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+spec:
+  clientId: tekton-dashboard
+  public: true
+  directAccess: false
+  secret: ''
+  advancedProtocolMappers: false
+  webUrl: {{ include "admin-tools.dashboardUrl" . }}
+  realmRef:
+   name: {{ .Values.keycloak.realm }}
+   kind: KeycloakRealm
+  redirectUris:
+    {{- include "admin-tools.redirectUris" . | nindent 4 }}
+{{- end }}

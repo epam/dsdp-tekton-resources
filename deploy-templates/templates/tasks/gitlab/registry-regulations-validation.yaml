@@ -1,0 +1,212 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: registry-regulations-validation
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used for registry regulations validation.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used for registry regulations validation.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  results:
+    - name: stepStatus
+      description: The status of the task's step
+  steps:
+    - name: registry-regulations-validation
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      volumeMounts:
+        - name: business-process-modeler-element-templates
+          mountPath: /var/lib/business-process-modeller-extensions/business-process-modeler-element-templates.json
+          subPath: business-process-modeler-element-templates.json
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        LOWCODE_VALIDATOR_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        declare VALIDATOR_PARAMS
+        declare -A REGULATION_TYPE=(
+          ["BUSINESS_PROCESS"]="bpmn"
+          ["BUSINESS_RULE"]="dmn"
+          ["UI_FORM"]="forms"
+          ["GLOBAL_VARS"]="global-vars"
+{{/*          ["DATA_MODEL"]="data-model"*/}}
+{{/*          ["REPORTS"]="reports"*/}}
+          ["ROLES"]="roles"
+          ["BUSINESS_PROCESS_AUTH"]="bp-auth"
+{{/*          ["EXT_INTEGRATIONS"]="ext-integrations"*/}}
+          ["EXCERPTS"]="excerpts"
+          ["NOTIFICATION_TEMPLATES"]="notifications"
+          ["REGISTRY_SETTINGS"]="settings"
+{{/*          ["BP_GROUPING"]="bp-grouping"*/}}
+{{/*          ["MOCK_INTEGRATIONS"]="mock-integrations"*/}}
+          ["ASSETS"]="assets"
+          ["I18N"]="i18n"
+{{/*          ["KNATIVE"]="knative"*/}}
+        )
+{{/*        declare -A EXT_INTEGRATION_FILE_TYPE=(*/}}
+{{/*          ["OUTBOUND"]="outbound.yml"*/}}
+{{/*          ["INBOUND"]="inbound.yml"*/}}
+{{/*        )*/}}
+
+        readonly LOWCODE_VALIDATOR_JAR NAMESPACE REGULATION_TYPE EXT_INTEGRATION_FILE_TYPE
+
+        function clone_registry_regulations_repository() {
+          local gitserver_name gitserver_user gitlab_host gitlab_token_secret_name \
+            gitlab_token registry_regulations_url_path
+          gitserver_name=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
+            -o jsonpath='{.spec.gitServer}'
+          )
+          gitserver_user=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitUser}')
+          gitlab_host=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitHost}')
+          gitlab_token_secret_name="ci-gitlab"
+          gitlab_token=$(kubectl get secret "${gitlab_token_secret_name}" \
+            --template='{{ "{{" }} .data.token | base64decode {{ "}}" }}'
+          )
+          registry_regulations_url_path=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
+            -o jsonpath='{.spec.gitUrlPath}'
+          )
+
+          # Clone the repository
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          git clone "https://${gitserver_user}:${gitlab_token}@${gitlab_host}${registry_regulations_url_path}.git"
+        }
+
+        function get_all_regulations() {
+          local all_regulations
+          local regulation_type=${REGULATION_TYPE[$1]}
+          all_regulations=$(
+            find "${regulation_type}" -not -path '*/\\.*' -type f ! -name '*.gitkeep*' \
+            | grep '.' \
+            | tr '\n' ','
+          )
+
+          if [[ -z "${all_regulations}" ]];
+          then
+            echo "[WARNING] No ${regulation_type} files found" >&2
+            all_regulations=""
+          else
+            echo "${all_regulations}" | sed 's/,$//'
+          fi
+        }
+
+        function set_validator_params() {
+          local bp_auth_files ext_inbound_files ext_outbound_files bpmn_files dmn_files \
+            form_files global_vars_files roles_files mock_integration_files reports_files \
+            registry_settings_file_path global_region
+
+          bp_auth_files=$( get_all_regulations "BUSINESS_PROCESS_AUTH" )
+{{/*          ext_inbound_files="${REGULATION_TYPE["EXT_INTEGRATIONS"]}/${EXT_INTEGRATION_FILE_TYPE["INBOUND"]}"*/}}
+{{/*          ext_outbound_files="${REGULATION_TYPE["EXT_INTEGRATIONS"]}/${EXT_INTEGRATION_FILE_TYPE["OUTBOUND"]}"*/}}
+          bpmn_files=$( get_all_regulations "BUSINESS_PROCESS" )
+          dmn_files=$( get_all_regulations "BUSINESS_RULE" )
+          form_files=$( get_all_regulations "UI_FORM" )
+          global_vars_files=$( get_all_regulations "GLOBAL_VARS" )
+          roles_files=$( get_all_regulations "ROLES" )
+{{/*          mock_integration_files=$( get_all_regulations "MOCK_INTEGRATIONS" )*/}}
+{{/*          reports_files=$( get_all_regulations "REPORTS" )*/}}
+
+          local settings_file="settings.yaml"
+          local registry_settings_file="settings.yml"
+          registry_settings_file_path="${REGULATION_TYPE["REGISTRY_SETTINGS"]}/$registry_settings_file"
+
+          echo "[INFO] Set registry regulations files validation parameters."
+          VALIDATOR_PARAMS="validate "
+          VALIDATOR_PARAMS+="--bp-auth-files=${bp_auth_files} "
+{{/*          VALIDATOR_PARAMS+="--ext-integrations-inbound=${ext_inbound_files} "*/}}
+{{/*          VALIDATOR_PARAMS+="--ext-integrations-outbound=${ext_outbound_files} "*/}}
+          VALIDATOR_PARAMS+="--bpmn-files=${bpmn_files} "
+          VALIDATOR_PARAMS+="--dmn-files=${dmn_files} "
+          VALIDATOR_PARAMS+="--form-files=${form_files} "
+          VALIDATOR_PARAMS+="--global-vars-files=${global_vars_files} "
+          VALIDATOR_PARAMS+="--roles-files=${roles_files} "
+{{/*          VALIDATOR_PARAMS+="--liquibase-files=data-model/main-liquibase.xml "*/}}
+          VALIDATOR_PARAMS+="--datafactory-settings-files=${settings_file} "
+          VALIDATOR_PARAMS+="--email-notification-template-folder=notifications/email "
+          VALIDATOR_PARAMS+="--inbox-notification-template-folder=notifications/inbox "
+          VALIDATOR_PARAMS+="--excerpt-folders=excerpts,excerpts-docx,excerpts-csv "
+{{/*          VALIDATOR_PARAMS+="--bp-grouping-files=bp-grouping/bp-grouping.yml "*/}}
+{{/*          VALIDATOR_PARAMS+="--mock-integration-files=${mock_integration_files} "*/}}
+{{/*          VALIDATOR_PARAMS+="--reports-files=${reports_files} "*/}}
+{{/*         VALIDATOR_PARAMS+="--report-folders=reports "*/}}
+          VALIDATOR_PARAMS+="--assets-folder=assets "
+
+          if [[ -f "${registry_settings_file_path}" ]]; then
+            VALIDATOR_PARAMS+="--registry-settings-files=${registry_settings_file_path} "
+          fi
+
+          global_region="{{ .Values.global.region }}"
+
+          if [[ "${global_region}" == "ua" ]]; then
+            VALIDATOR_PARAMS+="--diia-notification-template-folder=notifications/diia "
+          fi
+        }
+
+        function validate_registry_regulations() {
+          local step_status
+          CMD="java -jar -Dliquibase.secureParsing=false \
+        -DOPENSHIFT_NAMESPACE=${NAMESPACE} ${LOWCODE_VALIDATOR_JAR} ${VALIDATOR_PARAMS}"
+
+          set +e
+          echo "[INFO] Registry regulations files validation"
+          sh -c "$CMD"
+          step_status=${?}
+          echo -n "${step_status}" > /tekton/results/stepStatus
+
+          if [ "${step_status}" -ne 0 ]; then
+            echo "[WARNING] Registry regulations files did not pass validation"
+            echo "[WARNING] It is strongly recommended to fix all the errors before proceeding with the change"
+            echo "[WARNING] The pipeline status set as unstable"
+            exit 0
+          fi
+          echo "[INFO] Registry regulations files have been successfully validated"
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        trap clean_files EXIT
+
+        function registry_regulations_validation() {
+          clone_registry_regulations_repository
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+
+          set_validator_params
+          validate_registry_regulations
+
+          popd >/dev/null || exit 1
+        }
+
+        function main() {
+          registry_regulations_validation
+        }
+
+        main "$@"
+  volumes:
+    - name: business-process-modeler-element-templates
+      configMap:
+        name: business-process-modeler-element-templates
+        defaultMode: 420
+{{- end }}

@@ -1,0 +1,149 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: recreate-history-excerptor
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to recreate history-excerptor service.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to recreate history-excerptor service.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: recreate-history-excerptor
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        COMPONENT_NAME="history-excerptor"
+        readonly COMPONENT_NAME
+
+        function delete_history_excerptor() {
+          local cr_api_version cr_name
+          local -A history_excerptor=(["codebasebranch.v2.edp.epam.com"]="history-excerptor-master"
+            ["codebase.v2.edp.epam.com"]="history-excerptor")
+
+          echo "[INFO] Deleting history-excerptor component"
+          for key in "${!history_excerptor[@]}"; do
+            cr_api_version="${key}"
+            cr_name="${history_excerptor[${key}]}"
+            kubectl delete "${cr_api_version}" "${cr_name}" || true
+          done
+        }
+
+        function create_history_excerptor() {
+          local edp_gerrit_ci_user_username edp_gerrit_ci_user_password \
+            edp_gerrit_ci_user_secret_name history_excerptor_tmp_secret_name
+          edp_gerrit_ci_user_secret_name="edp-gerrit-ciuser"
+          edp_gerrit_ci_user_username=$(kubectl get secret "${edp_gerrit_ci_user_secret_name}" \
+            --template='{{ "{{" }} .data.username | base64decode {{ "}}" }}'
+          )
+          edp_gerrit_ci_user_password=$(kubectl get secret "${edp_gerrit_ci_user_secret_name}" \
+            --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+          history_excerptor_tmp_secret_name="repository-codebase-history-excerptor-temp"
+
+          echo "[INFO] Creating history-excerptor component"
+          if ! kubectl get secret "${history_excerptor_tmp_secret_name}" &>/dev/null; then
+            kubectl create secret generic "${history_excerptor_tmp_secret_name}" \
+              --from-literal=username="${edp_gerrit_ci_user_username}" \
+              --from-literal=password="${edp_gerrit_ci_user_password}"
+          fi
+          kubectl get configmap history-excerptor -o jsonpath='{.data.history-excerptor}' > ./tmp-history-excerptor.yaml
+          kubectl create -f ./tmp-history-excerptor.yaml || kubectl replace -f ./tmp-history-excerptor.yaml
+        }
+
+        function helm_uninstall() {
+          if helm list | grep -q "${COMPONENT_NAME}"; then
+            echo "[INFO] Uninstalling helm release - ${COMPONENT_NAME}"
+            helm uninstall "${COMPONENT_NAME}" || true
+          else
+            echo "[INFO] There is no helm release - ${COMPONENT_NAME}"
+          fi
+        }
+
+        function delete_keycloak_client() {
+          local keycloak_client_name="history-excerpt-history-user-admin"
+
+          if kubectl get kc "${keycloak_client_name}" &>/dev/null; then
+            echo "[INFO] Deleting keycloak client - ${keycloak_client_name}"
+                kubectl patch kc "${keycloak_client_name}" --type=merge -p "{\"metadata\":{\"finalizers\":[]}}"
+
+            kubectl delete kc "${keycloak_client_name}"
+          else
+            echo "[INFO] Keycloak client ${keycloak_client_name} does not exist"
+          fi
+        }
+
+        function delete_secret() {
+          local keycloak_client_secret_name="keycloak-history-user-admin-client-secret"
+
+          if kubectl get secret "${keycloak_client_secret_name}" &>/dev/null; then
+            echo "[INFO] Deleting secret - ${keycloak_client_secret_name}"
+            kubectl delete secret "${keycloak_client_secret_name}"
+          else
+            echo "[INFO] Secret ${keycloak_client_secret_name} does not exist"
+          fi
+        }
+
+        function delete_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+          echo "[INFO] Deleting project - ${COMPONENT_NAME} in Gerrit"
+          GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=no -o PubkeyAcceptedKeyTypes=ssh-rsa -i ./id_rsa"
+            ${GIT_SSH_COMMAND} -p ${gerrit_ssh_port} ${gerrit_username}@${gerrit_host} \
+            "delete-project delete --yes-really-delete --force ${COMPONENT_NAME}" || true
+          if kubectl get gerritproject "${COMPONENT_NAME}" &>/dev/null; then
+            echo "[INFO] Deleting GerritProject CR - ${COMPONENT_NAME}"
+            kubectl delete gerritproject "${COMPONENT_NAME}"
+          else
+            echo "[INFO] GerritProject ${COMPONENT_NAME} does not exist"
+          fi
+        }
+
+        function delete_history_excerptor_resources() {
+          helm_uninstall
+          delete_keycloak_client
+          delete_secret
+          delete_repository
+        }
+
+        function recreate_history_excerptor() {
+          delete_history_excerptor
+          delete_history_excerptor_resources
+          create_history_excerptor
+        }
+
+        function main() {
+          recreate_history_excerptor
+        }
+
+        main "$@"
+{{- end }}

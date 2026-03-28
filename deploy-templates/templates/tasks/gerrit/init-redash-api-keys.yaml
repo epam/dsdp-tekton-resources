@@ -1,0 +1,194 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: init-redash-api-keys
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to init Redash api keys.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to init Redash api keys.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: init-redash-api-keys
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        DEPLOYMENT_MODE=$(
+          helm get values registry-configuration \
+          | grep 'deploymentMode: ' \
+          | awk '{print $2}'
+        )
+        REDASH_API_KEYS_SECRET_NAME="redash-api-keys"
+        REDASH_SETUP_SECRET_NAME="redash-system-admin-creds"
+        REDASH_SYSTEM_ADMIN_EMAIL=$(
+          kubectl get secret "${REDASH_SETUP_SECRET_NAME}" \
+            --template='{{ "{{" }} .data.email | base64decode {{ "}}" }}'
+        )
+        REDASH_SYSTEM_ADMIN_PASSWORD=$(
+          kubectl get secret "${REDASH_SETUP_SECRET_NAME}" \
+            --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+        )
+        REDASH_COOKIE_FILE_NAME="cookie.txt"
+
+        declare REDASH_URL REDASH_API_KEY_NAME_JSON_PATH LANGUAGE
+        readonly DEPLOYMENT_MODE REDASH_API_KEYS_SECRET_NAME REDASH_SETUP_SECRET_NAME \
+          REDASH_SYSTEM_ADMIN_EMAIL REDASH_SYSTEM_ADMIN_PASSWORD REDASH_COOKIE_FILE_NAME
+
+        function obtain_redash_cookie() {
+          rm -f "${REDASH_COOKIE_FILE_NAME}"
+          echo "[INFO] Obtaining Redash cookie..."
+          curl --cookie-jar "${REDASH_COOKIE_FILE_NAME}" \
+            --data "email=${REDASH_SYSTEM_ADMIN_EMAIL}&password=${REDASH_SYSTEM_ADMIN_PASSWORD}" \
+            --header "Content-Type: application/x-www-form-urlencoded" \
+            --silent --request POST \
+            "${REDASH_URL}/login"
+
+          if [[ -f "${REDASH_COOKIE_FILE_NAME}" ]]; then
+            if [[ -s "${REDASH_COOKIE_FILE_NAME}" ]]; then
+              echo "[INFO] Redash cookie has been obtained successfully"
+            else
+              echo "[ERROR] Failed to read Redash login cookie, file ${REDASH_COOKIE_FILE_NAME} is empty!" >&2
+              exit 1
+            fi
+          else
+            echo "[ERROR] Failed to get Redash login cookie!" >&2
+            exit 1
+          fi
+        }
+
+        function regenerate_redash_api_key() {
+          local redash_response redash_response_body redash_response_code \
+            redash_regenerated_api_key encoded_redash_regenerated_api_key
+          echo "[INFO] Regenerating Redash api key..."
+          redash_response=$(
+            curl --cookie "${REDASH_COOKIE_FILE_NAME}" \
+              --write-out "\n%{http_code}" \
+              --silent --request POST \
+              "${REDASH_URL}/api/users/1/regenerate_api_key"
+          )
+          redash_response_body=$(
+            echo "${redash_response}" \
+            | head -n-1
+          )
+          redash_response_code=$(
+            echo "${redash_response}" \
+            | tail -n1
+          )
+
+          if [[ ${redash_response_code} -eq 200 ]]; then
+            redash_regenerated_api_key=$(
+              echo "${redash_response_body}" \
+              | jq -r '.api_key'
+            )
+            echo "[INFO] Redash api key has been successfully regenerated"
+            echo "[INFO] Patching Redash secret API Key - ${REDASH_API_KEYS_SECRET_NAME}"
+            encoded_redash_regenerated_api_key=$(
+              echo -n "${redash_regenerated_api_key}" \
+              | base64
+            )
+            kubectl patch secret "${REDASH_API_KEYS_SECRET_NAME}" \
+              --patch '{"data":{"'"${REDASH_API_KEY_NAME_JSON_PATH}"'":"'"${encoded_redash_regenerated_api_key}"'"}}'
+          else
+            echo "[ERROR] Something went wrong while regenerating Redash api key!" >&2
+            exit 1
+          fi
+        }
+
+        function restart_redash_exporter_pod() {
+          if [[ -n "${LANGUAGE}" ]]; then
+            kubectl delete pod \
+              --selector="app=redash-exporter-${LANGUAGE}" \
+              --grace-period=0 \
+              --force
+          fi
+        }
+
+        function init_redash_api_key() {
+          local redash_api_key redash_response redash_response_http_code \
+            is_redash_api_key_regenerated
+          redash_api_key=$(
+            kubectl get secret "${REDASH_API_KEYS_SECRET_NAME}" \
+              --template='{{ "{{" }} index .data "'"${REDASH_API_KEY_NAME_JSON_PATH}"'" | base64decode {{ "}}" }}'
+          )
+          redash_response=$(
+            curl --write-out "\n%{http_code}" \
+              --header "Authorization: Key ${redash_api_key}" \
+              --header "Content-Type: application/json" \
+              --silent --request GET \
+              "${REDASH_URL}/api/users"
+          )
+          redash_response_http_code=$(
+            echo "${redash_response}" \
+            | tail -n1
+          )
+          is_redash_api_key_regenerated="false"
+
+          if [[ ${redash_response_http_code} -eq 200 ]]; then
+            echo "[INFO] Redash api key is working and up to date"
+          elif [[ ${redash_response_http_code} -eq 403 ]]; then
+            echo "[ERROR] Please ensure that Redash system admin user has been added to admin group in Redash.
+        Possible solution:
+        1. Check if there is no user with email ${REDASH_SYSTEM_ADMIN_EMAIL} in the user-management Keycloak;
+        2. Run the following commands in Redash deployment pod(s):
+        export DATABASE_URL=postgresql://\$REDASH_DATABASE_USER:\$REDASH_DATABASE_PASSWORD@\$REDASH_DATABASE_HOSTNAME/\$REDASH_DATABASE_DB;
+        python ./manage.py users grant_admin ${REDASH_SYSTEM_ADMIN_EMAIL}" >&2
+            exit 1
+          elif [[ ${redash_response_http_code} -eq 404 ]]; then
+            obtain_redash_cookie
+            regenerate_redash_api_key
+            is_redash_api_key_regenerated="true"
+          fi
+
+          if [[ "${is_redash_api_key_regenerated}" == "true" ]]; then
+            restart_redash_exporter_pod
+          fi
+        }
+
+        function init_redash_api_keys() {
+          if [[ "${DEPLOYMENT_MODE}" == "development" ]]; then
+            echo "[INFO] Initializing Redash Admin api key..."
+            REDASH_URL="http://redash-admin/reports"
+            REDASH_API_KEY_NAME_JSON_PATH="admin-api-key"
+            LANGUAGE=""
+            init_redash_api_key
+            echo "[INFO] Redash Admin api key has been successfully initialized"
+          fi
+          for lang in $(helm get values registry-configuration | yq '.global.supportedLanguages[]'); do
+            echo "[INFO] Initializing Redash Viewer ${lang} api key..."
+            REDASH_URL="http://redash-viewer-${lang}/reports/${lang}"
+            REDASH_API_KEY_NAME_JSON_PATH="viewer-api-key-${lang}"
+            LANGUAGE="${lang}"
+            init_redash_api_key
+            echo "[INFO] Redash Viewer ${lang} api key has been successfully initialized"
+          done
+          rm -f "${REDASH_COOKIE_FILE_NAME}"
+        }
+
+        function main() {
+          init_redash_api_keys
+        }
+
+        main "$@"
+{{- end }}

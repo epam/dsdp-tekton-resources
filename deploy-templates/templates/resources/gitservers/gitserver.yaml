@@ -1,0 +1,20 @@
+{{- $server := .Values.gitServer }}
+{{- if has $server.provider $.Values.global.gitProviders }}
+apiVersion: v2.edp.epam.com/v1
+kind: GitServer
+metadata:
+  name: {{ $server.provider }}
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+spec:
+  gitHost: {{ $server.host }}
+  gitProvider: {{ $server.provider }}
+  gitUser: {{ dig "gitUser" "git" $server }}
+  httpsPort: {{ dig "httpsPort" "443" $server }}
+  nameSshKeySecret: {{ default (printf "ci-%s" $server.provider | quote) $server.nameSshKeySecret }}
+  sshPort: {{ dig "sshPort" "22" $server }}
+  skipWebhookSSLVerification: {{ $server.webhook.skipWebhookSSLVerification }}
+  {{- if and (not (eq "gerrit" $server.provider)) ($server.webhook.create) }}
+  webhookUrl: {{ include "eventlistener.url" . | quote }}
+  {{- end }}
+{{- end }}

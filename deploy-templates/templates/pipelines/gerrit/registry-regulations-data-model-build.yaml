@@ -1,0 +1,115 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: registry-regulations-data-model-build
+spec:
+  description: The following pipeline can be used to create/build/deploy data model components.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+      default: registry-regulations
+  tasks:
+    - name: create-schema
+      taskRef:
+        kind: Task
+        name: create-master-candidate-schema
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      workspaces:
+        - name: source
+          workspace: source
+    - name: rollback-data-services-repositories-commits
+      taskRef:
+        kind: Task
+        name: rollback-data-services-repositories-commits
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      workspaces:
+        - name: source
+          workspace: source
+      runAfter:
+        - create-schema
+    - name: generate-projects
+      taskRef:
+        kind: Task
+        name: generate-projects
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      workspaces:
+        - name: source
+          workspace: source
+      runAfter:
+        - rollback-data-services-repositories-commits
+    - name: build-projects
+      taskRef:
+        kind: Task
+        name: build-projects
+      params:
+        - name: log_level
+          value: $(params.log_level
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      workspaces:
+        - name: source
+          workspace: source
+      runAfter:
+        - generate-projects
+    - name: delete-data-services
+      taskRef:
+        kind: Task
+        name: delete-data-services
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: is_cleanup
+          value: "false"
+      workspaces:
+        - name: source
+          workspace: source
+      runAfter:
+        - build-projects
+    - name: deploy-projects
+      taskRef:
+        kind: Task
+        name: deploy-projects
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - delete-data-services
+      workspaces:
+        - name: source
+          workspace: source
+    - name: generate-geoserver-rls-envoy
+      taskRef:
+        kind: Task
+        name: generate-geoserver-rls-envoy
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      workspaces:
+        - name: source
+          workspace: source
+      runAfter:
+        - create-schema
+  workspaces:
+    - description: >-
+        The workspaces which can be used to build registry-regulations repository.
+      name: source
+{{- end }}

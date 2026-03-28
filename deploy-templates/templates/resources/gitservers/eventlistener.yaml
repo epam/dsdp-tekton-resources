@@ -1,0 +1,36 @@
+{{- $server := .Values.gitServer }}
+{{- if and (has $server.provider $.Values.global.gitProviders) $server.eventListener.enabled }}
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: {{ $server.provider }}
+  labels:
+    app.edp.epam.com/gitServer: {{ $server.provider }}
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+spec:
+  triggers:
+    - triggerRef: {{ $server.provider }}-build
+{{/*    - triggerRef: {{ $server.provider }}-review*/}}
+  resources:
+    kubernetesResource:
+      spec:
+        template:
+          spec:
+            serviceAccountName: pipeline
+            containers:
+              - name: ''
+                resources:
+                  {{- toYaml $server.eventListener.resources | nindent 18 }}
+            {{- with $server.eventListener.nodeSelector }}
+            nodeSelector:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+            {{- with $server.eventListener.affinity }}
+            affinity:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+            {{- with $server.eventListener.tolerations }}
+            tolerations:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+{{- end }}

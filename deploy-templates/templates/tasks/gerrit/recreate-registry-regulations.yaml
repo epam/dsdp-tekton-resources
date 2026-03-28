@@ -1,0 +1,146 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: recreate-registry-regulations
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to recreate registry-regulations service.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to recreate registry-regulations service.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: delete_registry_regulations_gerrit_repository
+      description: false or true.
+      type: string
+      default: "false"
+  steps:
+    - name: recreate-registry-regulations
+      image: {{ template "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: DELETE_REGISTRY_REGULATIONS_GERRIT_REPOSITORY
+          value: $(params.delete_registry_regulations_gerrit_repository)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        GERRIT_HOST=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+        GERRIT_SSH_PORT=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+        GERRIT_SSH_SECRET_NAME="gerrit-ciuser-sshkey"
+        GERRIT_USERNAME=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+        readonly GERRIT_HOST GERRIT_SSH_PORT GERRIT_SSH_SECRET_NAME GERRIT_USERNAME
+
+        function delete_registry_regulations_resources() {
+          local cr_api_version cr_name
+          local -A registry_regulations=(["codebasebranch.v2.edp.epam.com"]="registry-regulations-master"
+            ["codebase.v2.edp.epam.com"]="registry-regulations" ["secret"]="registry-regulation-state"
+          )
+
+          echo "[INFO] Removing registry-regulations component"
+          for key in "${!registry_regulations[@]}"; do
+            if [[ -z "$1" || "$1" = "${key}" ]]; then
+              cr_api_version="${key}"
+              cr_name="${registry_regulations[${key}]}"
+              kubectl delete "${cr_api_version}" "${cr_name}" || true
+            fi
+          done
+        }
+
+        function delete_registry_regulations_repository() {
+          local gerrit_repositories
+
+          kubectl get secret "${GERRIT_SSH_SECRET_NAME}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' > ./id_rsa \
+            && chmod 400 ./id_rsa
+          gerrit_repositories=$(ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no \
+            -i ./id_rsa -p "${GERRIT_SSH_PORT}" "${GERRIT_USERNAME}@${GERRIT_HOST}" gerrit ls-projects)
+
+          if [[ "${gerrit_repositories}" == *"registry-regulations"* ]]; then
+            echo "Removing registry-regulations repository"
+            ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i ./id_rsa -p "${GERRIT_SSH_PORT}" \
+              "${GERRIT_USERNAME}@${GERRIT_HOST}" delete-project delete --yes-really-delete --force registry-regulations
+            kubectl delete gerritproject.v2.edp.epam.com \
+              gerrit-registry-regulations --ignore-not-found --force
+          fi
+        }
+
+        function create_registry_regulations() {
+          local edp_gerrit_ci_user_username edp_gerrit_ci_user_password
+          readonly edp_gerrit_ci_user_secret_name="edp-gerrit-ciuser"
+          readonly registry_regulations_tmp_secret_name="repository-codebase-registry-regulations-temp"
+          edp_gerrit_ci_user_username=$(kubectl get secret "${edp_gerrit_ci_user_secret_name}" \
+            --template='{{ "{{" }} .data.username | base64decode {{ "}}" }}'
+          )
+          edp_gerrit_ci_user_password=$(kubectl get secret "${edp_gerrit_ci_user_secret_name}" \
+            --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+
+          echo "[INFO] Creating registry-regulations component"
+          if ! kubectl get secret "${registry_regulations_tmp_secret_name}" &>/dev/null; then
+            kubectl create secret generic "${registry_regulations_tmp_secret_name}" \
+              --from-literal=username="${edp_gerrit_ci_user_username}" \
+              --from-literal=password="${edp_gerrit_ci_user_password}"
+          fi
+          kubectl get configmap registry-regulations -o jsonpath='{.data.registry-regulations}' > ./tmp-registry-regulations.yaml
+          kubectl create -f ./tmp-registry-regulations.yaml || kubectl replace -f ./registry-regulations.yaml
+        }
+
+        function trigger_registry_regulations_delete_pipeline() {
+          local registry_regulations_delete_pipeline_name="registry-regulations-delete"
+          echo "[INFO] Executing ${registry_regulations_delete_pipeline_name} pipeline..."
+          if tkn pipeline start "${registry_regulations_delete_pipeline_name}" \
+            --showlog \
+            --exit-with-pipelinerun-error \
+            --workspace name=source,emptyDir="" \
+            --use-param-defaults; then
+            echo "[INFO] Pipeline ${registry_regulations_delete_pipeline_name} has been succeeded!"
+          else
+            echo "[ERROR] Pipeline ${registry_regulations_delete_pipeline_name} has been failed!" >&2
+            exit 1
+          fi
+        }
+
+        function build_registry_regulations() {
+          local registry_regulations_build_pipeline_name="registry-regulations-build"
+          echo "[INFO] Executing ${registry_regulations_build_pipeline_name} pipeline..."
+          tkn pipeline start "${registry_regulations_build_pipeline_name}" \
+            --workspace name=source,emptyDir="" \
+            --use-param-defaults
+        }
+
+        function recreate_registry_regulations() {
+          if [[ "${DELETE_REGISTRY_REGULATIONS_GERRIT_REPOSITORY}" == "true" ]]; then
+            trigger_registry_regulations_delete_pipeline
+            delete_registry_regulations_resources ""
+            delete_registry_regulations_repository
+            create_registry_regulations
+          else
+            trigger_registry_regulations_delete_pipeline
+            delete_registry_regulations_resources "secret"
+            build_registry_regulations
+          fi
+        }
+
+        function main() {
+          recreate_registry_regulations
+        }
+
+        main "$@"
+{{- end }}

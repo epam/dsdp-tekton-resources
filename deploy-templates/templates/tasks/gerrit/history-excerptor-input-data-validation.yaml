@@ -1,0 +1,93 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  labels:
+    app: tekton
+    collect.logs: plain-text
+  name: history-excerptor-input-data-validation
+spec:
+  description: >-
+    The following task can be used to validate input data for history excerpts generation.
+  params:
+    - default: info
+      description: info or debug.
+      name: log_level
+      type: string
+    - name: table_name
+      type: string
+    - name: uuid
+      type: string
+  steps:
+    - env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: NAME_OF_TABLE
+          value: $(params.table_name)
+        - name: ID
+          value: $(params.uuid)
+      image: {{ include "pipeline.agent.java" . }}
+      resources: {}
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        # This function is used to validate input data for history-excerptor job.
+        function history_excerptor_input_data_validation() {
+          local registry_db_name operational_cluster_secret_name operational_pg_name \
+            operational_pod_name current_schema_name table_name_validation
+
+          registry_db_name="registry"
+          operational_cluster_secret_name="operational-pguser-postgres"
+          operational_pg_name=$(
+            kubectl get secret "${operational_cluster_secret_name}" \
+              --template='{{ "{{" }} .data.user | base64decode }}'
+          )
+          operational_pod_name=$(
+            kubectl get pod \
+              -l postgres-operator.crunchydata.com/patroni=operational-ha \
+              -o jsonpath='{.items[*].metadata.name}'
+          )
+
+          echo "[INFO] Validating requested table name: ${NAME_OF_TABLE}"
+          current_schema_name=$(
+            kubectl exec "${operational_pod_name}" -c database -- \
+              psql "${registry_db_name}" -U "${operational_pg_name}" -t -c \
+              "select current_schema();" \
+            | tr -d ' '
+          )
+          table_name_validation=$(
+            kubectl exec "${operational_pod_name}" -c database -- psql -d "${registry_db_name}" \
+              -U "${operational_pg_name}" -t -c \
+              "select count(*) from pg_tables where tablename='${NAME_OF_TABLE}' and schemaname='${current_schema_name}';" \
+            | tr -d ' '
+          )
+          if [[ "${table_name_validation}" == "1" ]]; then
+            echo "[INFO] Table name validation is passed"
+          else
+            echo "[ERROR] Table ${NAME_OF_TABLE} does'nt exist. Validadion FAILED" >&2
+            exit 1
+          fi
+          echo "[INFO] Validating requested ID"
+          if [[ "${ID}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+            echo "[INFO] Requested ID ${ID} is VALID"
+            echo "[INFO] UUID validation is passed"
+          else
+            echo "[ERROR] Validadion Failed. Please enter ID in UUID format xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx." >&2
+            exit 1
+          fi
+        }
+
+        # This is main function.
+        function main() {
+          history_excerptor_input_data_validation
+        }
+
+        main "$@"
+{{- end }}

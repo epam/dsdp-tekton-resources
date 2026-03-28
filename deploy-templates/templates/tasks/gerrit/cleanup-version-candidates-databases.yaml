@@ -1,0 +1,129 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-version-candidates-databases
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to cleanup version candidates temporary databases.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to cleanup version candidates temporary databases.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: cleanup-version-candidates-databases
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        OPERATIONAL_CLUSTER_SECRET_NAME="operational-pguser-postgres"
+        OPERATIONAL_PG_USER=$(kubectl get secret "${OPERATIONAL_CLUSTER_SECRET_NAME}" \
+          --template='{{ "{{" }} .data.user | base64decode }}'
+        )
+        OPERATIONAL_POD_NAME=$(kubectl get pod \
+          -l postgres-operator.crunchydata.com/patroni=operational-ha \
+          -o jsonpath='{.items[*].metadata.name}'
+        )
+        declare VERSION_CANDIDATES_IDS_ARRAY VERSION_CANDIDATE_TEMPORARY_DATABASES_IDS_ARRAY
+        readonly OPERATIONAL_CLUSTER_SECRET_NAME OPERATIONAL_PG_USER OPERATIONAL_POD_NAME
+
+        function get_open_version_candidates_ids() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' > ./id_rsa \
+            && chmod 400 ./id_rsa
+
+          VERSION_CANDIDATES_IDS_ARRAY=$(ssh -i ./id_rsa -o PubkeyAcceptedKeyTypes=ssh-rsa \
+            -o StrictHostKeyChecking=no -p "${gerrit_ssh_port}" \
+            "${gerrit_username}"@"${gerrit_host}" gerrit query --format=JSON \
+            status:open project:registry-regulations \
+            | sed -e 's/[{}]/''/g' \
+            | sed s/\"//g \
+            | awk -v RS=',' -F: '$1=="number"{print $2}'
+          )
+          VERSION_CANDIDATES_IDS_ARRAY=$(echo "${VERSION_CANDIDATES_IDS_ARRAY}" | tr -d ' ')
+
+          while IFS=$'\n' read -r version_candidates_id; do
+            VERSION_CANDIDATES_IDS_ARRAY+=("${version_candidates_id}")
+          done <<< "${VERSION_CANDIDATES_IDS_ARRAY}"
+        }
+
+        function get_temporary_databases_ids() {
+          local crunchy_databases_array database_id
+
+          crunchy_databases_array=$(kubectl exec "${OPERATIONAL_POD_NAME}" -c database -- \
+              psql postgres -U "${OPERATIONAL_PG_USER}" -t -c \
+              "select datname from pg_database"
+          )
+          crunchy_databases_array=$(echo "${crunchy_databases_array}" | tr -d ' ')
+
+          while IFS=$'\n' read -r database_name; do
+            crunchy_databases_array+=("${database_name}")
+          done <<< "${crunchy_databases_array}"
+
+          for database_name in "${crunchy_databases_array[@]}"; do
+            if [[ "${database_name}" == "registry_dev"* ]]; then
+              database_id=$(echo "${database_name}" | cut -d "_" -f 3)
+              VERSION_CANDIDATE_TEMPORARY_DATABASES_IDS_ARRAY+=("${database_id}")
+            fi
+          done
+        }
+
+        function remove_temporary_version_candidate_database() {
+          local contains
+
+          for tmp_database_id in "${VERSION_CANDIDATE_TEMPORARY_DATABASES_IDS_ARRAY[@]}"; do
+            contains="false"
+            for version_candidate_id in "${VERSION_CANDIDATES_IDS_ARRAY[@]}"; do
+              if [[ "${tmp_database_id}" == "${version_candidate_id}" ]]; then
+                contains="true"
+                break
+              fi
+            done
+            if [[ "${contains}" == "false" ]]; then
+              echo "[INFO] Removing temporary version candidate DB - registry_dev_${tmp_database_id}"
+              kubectl exec "${OPERATIONAL_POD_NAME}" -c database -- \
+                psql postgres -U "${OPERATIONAL_PG_USER}" -t -c \
+                "drop database if exists registry_dev_${tmp_database_id} with(force)"
+            fi
+          done
+        }
+
+        function cleanup_version_candidates_databases() {
+          echo "[INFO] Running cleanup version candidate databases"
+          get_open_version_candidates_ids
+          get_temporary_databases_ids
+          remove_temporary_version_candidate_database
+        }
+
+        function main() {
+          cleanup_version_candidates_databases
+        }
+
+        main "$@"
+{{- end }}

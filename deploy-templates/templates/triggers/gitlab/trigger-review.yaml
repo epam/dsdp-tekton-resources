@@ -1,0 +1,29 @@
+{{/*{{- $server := .Values.gitServer }}*/}}
+{{/*{{- if and (eq $server.provider "{{ $server.provider }}" ) (has $server.provider $.Values.global.gitProviders) }}*/}}
+{{/*apiVersion: triggers.tekton.dev/v1beta1*/}}
+{{/*kind: Trigger*/}}
+{{/*metadata:*/}}
+{{/*  name: {{ $server.provider }}-review*/}}
+{{/*  labels:*/}}
+{{/*    {{- include "tekton-resources.labels" . | nindent 4 }}*/}}
+{{/*spec:*/}}
+{{/*  interceptors:*/}}
+{{/*    - ref:*/}}
+{{/*        name: {{ $server.provider }}*/}}
+{{/*      params:*/}}
+{{/*        - name: "secretRef"*/}}
+{{/*          value:*/}}
+{{/*            secretName: ci-{{ $server.provider }}*/}}
+{{/*            secretKey: secretString*/}}
+{{/*        - name: "eventTypes"*/}}
+{{/*          value: ["Merge Request Hook", "Note Hook"]*/}}
+{{/*    - ref:*/}}
+{{/*        name: "cel"*/}}
+{{/*      params:*/}}
+{{/*        - name: "filter"*/}}
+{{/*          value: "body.object_attributes.action in ['open', 'reopen', 'update'] && !(has(body.changes.assignees) || has(body.changes.reviewers)) || (body.object_kind == 'note' && has(body.merge_request))"*/}}
+{{/*  bindings:*/}}
+{{/*    - ref: {{ $server.provider }}-binding-review*/}}
+{{/*  template:*/}}
+{{/*    ref: {{ $server.provider }}-review-template*/}}
+{{/*{{- end }}*/}}

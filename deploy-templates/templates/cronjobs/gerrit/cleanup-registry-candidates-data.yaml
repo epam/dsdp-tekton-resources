@@ -1,0 +1,29 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cleanup-version-candidates-data
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.global.regulationManagement.cleanupVersionCandidateDBsCronSchedule | default "0 17 * * 1-5" }}
+  {{- with .Values.global.timeZone }}
+  timeZone: {{ . }}
+  {{- end }}
+  successfulJobsHistoryLimit: {{ .Values.global.regulationManagement.successfulJobsHistoryLimit | default "1" }}
+  failedJobsHistoryLimit: {{ .Values.global.regulationManagement.failedJobsHistoryLimit | default "1" }}
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            {{- include "tekton-resources.labels" .  | nindent 12 }}
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: pipeline
+          containers:
+            - name: cleanup-version-candidates-data
+              image: curlimages/curl
+              args: ["curl", "-X", "POST", "--data", "{}", "el-cleanup-version-candidates-data.{{ .Release.Namespace }}.svc.cluster.local:8080"]
+{{- end }}

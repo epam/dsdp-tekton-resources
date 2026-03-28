@@ -1,0 +1,189 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: create-redash-roles
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to create roles in Redash.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to create roles in Redash.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: create-redash-roles
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        DEPLOYMENT_MODE=$(helm get values registry-configuration \
+          | grep 'deploymentMode: ' \
+          | awk '{print $2}'
+        )
+        REDASH_PUBLISHER_JAR="/utilities/report-publisher/report-publisher.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+        REGISTRY_REGULATION_DIR="$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        declare CLUSTER_SECRET_NAME DATABASE_HOST DATABASE_NAME DATABASE_PORT \
+          DATABASE_USERNAME DATABASE_PASSWORD
+        readonly DEPLOYMENT_MODE REDASH_PUBLISHER_JAR REGISTRY_REGULATION_REPOSITORY_NAME \
+          REGISTRY_REGULATION_DIR
+
+        function clone_registry_regulations_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i ./id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        function init_default_values() {
+          CLUSTER_SECRET_NAME="analytical-pguser-postgres"
+          DATABASE_HOST="analytical-primary"
+          DATABASE_NAME="registry"
+          DATABASE_PORT="5432"
+          DATABASE_USERNAME=$(
+            kubectl get secret "${CLUSTER_SECRET_NAME}" \
+              --template='{{ "{{" }} .data.user | base64decode {{ "}}" }}'
+          )
+          DATABASE_PASSWORD=$(
+            kubectl get secret "${CLUSTER_SECRET_NAME}" \
+              --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+        }
+
+        function init_auditor_values() {
+          CLUSTER_SECRET_NAME="operational-pguser-postgres"
+          DATABASE_HOST="operational-primary"
+          DATABASE_NAME="audit"
+          DATABASE_PORT="5432"
+          DATABASE_USERNAME=$(
+            kubectl get secret "${CLUSTER_SECRET_NAME}" \
+              --template='{{ "{{" }} .data.user | base64decode {{ "}}" }}'
+          )
+          DATABASE_PASSWORD=$(
+            kubectl get secret "${CLUSTER_SECRET_NAME}" \
+              --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+        }
+
+        function exec_report_publisher() {
+          local command
+          command="java -jar ${redash_additional_jar_parameters}"
+
+          for key in "${!report_publisher_cmd_params[@]}"; do
+            command+=" -D${key}=${report_publisher_cmd_params[${key}]}"
+          done
+
+          command+=" ${REDASH_PUBLISHER_JAR} --${redash_role}"
+
+          bash -c "${command}"
+        }
+
+        function create_redash_role() {
+          declare -A report_publisher_cmd_params
+          local redash_admin_url redash_admin_api_key redash_additional_jar_parameters \
+            redash_viewer_url redash_viewer_api_key roles_secret_name analytics_admin_role_pass \
+            audit_role_pass
+
+          redash_admin_url="http://redash-admin/reports"
+          redash_additional_jar_parameters=""
+          redash_admin_api_key=$(
+            kubectl get secret redash-api-keys \
+              --template='{{ "{{" }} index .data "admin-api-key" | base64decode {{ "}}" }}'
+          )
+          roles_secret_name="citus-roles-secrets"
+          analytics_admin_role_pass=$(
+            kubectl get secret ${roles_secret_name} \
+              --template='{{ "{{" }} .data.anAdmPass | base64decode {{ "}}" }}'
+          )
+          audit_role_pass=$(
+            kubectl get secret ${roles_secret_name} \
+              --template='{{ "{{" }} .data.anRolePass | base64decode {{ "}}" }}'
+          )
+          report_publisher_cmd_params=(
+            ["POSTGRES_USER"]="${DATABASE_USERNAME}"
+            ["POSTGRES_PASSWORD"]="${DATABASE_PASSWORD}"
+            ["DB_NAME"]="${DATABASE_NAME}"
+            ["DB_URL"]="${DATABASE_HOST}"
+            ["DB_PORT"]="${DATABASE_PORT}"
+            ["PWD_ADMIN"]="${analytics_admin_role_pass}"
+            ["PWD_AUDITOR"]="${audit_role_pass}"
+          )
+
+          if [[ "${redash_role}" == "admin" ]]; then
+            redash_additional_jar_parameters+=" -Dredash.default-instance.url=${redash_admin_url}"
+            redash_additional_jar_parameters+=" -Dredash.default-instance.api-key=${redash_admin_api_key}"
+          else
+            for lang in $(helm get values registry-configuration | yq r - 'global.supportedLanguages[*]'); do
+              redash_viewer_url="http://redash-viewer-${lang}/reports/${lang}"
+              redash_viewer_api_key=$(
+                kubectl get secret redash-api-keys \
+                  --template='{{ "{{" }} index .data \"viewer-api-key-${lang}\" | base64decode {{ "}}" }}'
+              )
+              redash_additional_jar_parameters+=" -Dredash.lang.${lang}.url=${redash_viewer_url}"
+              redash_additional_jar_parameters+=" -Dredash.lang.${lang}.api-key=${redash_viewer_api_key}"
+            done
+          fi
+
+          echo "[INFO] Creating Redash ${redash_role} role..."
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+          exec_report_publisher redash_additional_jar_parameters report_publisher_cmd_params redash_role
+          popd >/dev/null || exit 1
+          echo "[INFO] Redash ${redash_role} role has been successfully created."
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_DIR}"
+        }
+
+        trap clean_files EXIT
+
+        function create_redash_roles() {
+          clone_registry_regulations_repository
+          local redash_roles
+          redash_roles=("admin" "roles" "auditor")
+          for redash_role in "${redash_roles[@]}"; do
+            if [[ "${redash_role}" == "auditor" ]]; then
+              init_auditor_values
+            else
+              init_default_values
+            fi
+            if [[ "${redash_role}" != "admin" || ("${DEPLOYMENT_MODE}" == "development" && "${redash_role}" == "admin") ]]; then
+              create_redash_role redash_role
+            fi
+          done
+        }
+
+        function main() {
+          create_redash_roles
+        }
+
+        main "$@"
+{{- end }}

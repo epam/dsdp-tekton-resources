@@ -1,0 +1,22 @@
+{{- if .Values.dashboard.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: tekton-dashboard
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    konghq.com/override: "kong-admin-tools-set-timeouts"
+    konghq.com/path: /
+    konghq.com/plugins: 'tekton-dashboard-oidc,portals-cors-plugin'
+    konghq.com/protocol: http
+  labels:
+    {{- include "tekton-dashboard.labels" . | nindent 4 }}
+spec:
+  ports:
+    - name: http
+      port: 9097
+      protocol: TCP
+      targetPort: 9097
+  selector:
+    {{- include "tekton-dashboard.selectorLabels" . | nindent 4 }}
+{{- end }}

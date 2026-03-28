@@ -1,0 +1,113 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: init-docker-registry
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to init Nexus docker-registry secret.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to init Nexus docker-registry secret.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: init-docker-registry
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(
+          cat /var/run/secrets/kubernetes.io/serviceaccount/namespace
+        )
+        ARTIFACTS_STORAGE=$(
+          helm get values registry-configuration \
+          | yq '.global.artifactsStorage'
+        )
+
+        declare PUSH_SECRET DOCKER_SERVER NEXUS_CI_USER_SECRET NEXUS_CI_USER_USERNAME \
+          NEXUS_CI_USER_PASSWORD
+        readonly NAMESPACE ARTIFACTS_STORAGE
+
+        function init_registry_nexus_secret() {
+          echo "[INFO] Init registry Nexus docker-registry secret"
+          PUSH_SECRET="nexus-docker-registry-namespaced"
+          DOCKER_SERVER=$(
+            kubectl get edpcomponent docker-registry -o jsonpath='{.spec.url}'
+          )
+          NEXUS_CI_USER_SECRET="nexus-ci.user"
+          NEXUS_CI_USER_USERNAME=$(
+            kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+              --template='{{ "{{" }} .data.username | base64decode {{ "}}" }}'
+          )
+          NEXUS_CI_USER_PASSWORD=$(
+            kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+              --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+          if kubectl get secret "${PUSH_SECRET}" &>/dev/null; then
+            echo "[INFO] Deleting secret - ${PUSH_SECRET}"
+            kubectl delete secret "${PUSH_SECRET}"
+          fi
+          echo "[INFO] Creating secret - ${PUSH_SECRET}"
+          kubectl create secret docker-registry "${PUSH_SECRET}" \
+            --docker-username="${NEXUS_CI_USER_USERNAME}" \
+            --docker-password="${NEXUS_CI_USER_PASSWORD}" \
+            --docker-server="${DOCKER_SERVER}" \
+            --docker-email="${NEXUS_CI_USER_USERNAME}"
+        }
+
+        function init_platform_nexus_secret() {
+          echo "[INFO] Init platform Nexus docker-registry secret"
+          PUSH_SECRET="platform-nexus-docker-registry-namespaced"
+          DOCKER_SERVER="docker-registry.control-plane-nexus.svc:5000"
+          NEXUS_CI_USER_SECRET="nexus-admin-${NAMESPACE}"
+          NEXUS_CI_USER_USERNAME=$(
+            kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+              --template='{{ "{{" }} .data.username | base64decode {{ "}}" }}'
+          )
+          NEXUS_CI_USER_PASSWORD=$(
+            kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+              --template='{{ "{{" }} .data.password | base64decode {{ "}}" }}'
+          )
+          if kubectl get secret "${PUSH_SECRET}" &>/dev/null; then
+            echo "[INFO] Deleting secret - ${PUSH_SECRET}"
+            kubectl delete secret "${PUSH_SECRET}"
+          fi
+          echo "[INFO] Creating secret - ${PUSH_SECRET}"
+          kubectl create secret docker-registry "${PUSH_SECRET}" \
+            --docker-username="${NEXUS_CI_USER_USERNAME}" \
+            --docker-password="${NEXUS_CI_USER_PASSWORD}" \
+            --docker-server="${DOCKER_SERVER}" \
+            --docker-email="${NEXUS_CI_USER_USERNAME}"
+        }
+
+        function init_docker_registry() {
+          if [[ "${ARTIFACTS_STORAGE}" == "registry" ]]; then
+            init_registry_nexus_secret
+          else
+            init_platform_nexus_secret
+          fi
+        }
+
+        function main() {
+          init_docker_registry
+        }
+
+        main "$@"
+{{- end }}

@@ -1,0 +1,93 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: tekton-queue
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to deal with Tekton queue.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to deal with Tekton queue
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: pipeline_name
+      type: string
+    - name: pipeline_run_name
+      type: string
+    - name: pipeline_queue_action
+      type: string
+      default: "mock"
+  steps:
+    - name: tekton-queue
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: ACTION
+          value: $(params.pipeline_queue_action)
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: PIPELINE_NAME
+          value: $(params.pipeline_name)
+        - name: PIPELINE_RUN_NAME
+          value: $(params.pipeline_run_name)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        ACTION="${ACTION:-mock}"
+        PIPELINE_NAME="${PIPELINE_NAME:-mock}"
+        PIPELINE_RUN_NAME="${PIPELINE_RUN_NAME:-mock}"
+        CONFIGMAP_LOCK_NAME="${PIPELINE_NAME}-pipeline-lock"
+        readonly ACTION PIPELINE_NAME PIPELINE_RUN_NAME CONFIGMAP_LOCK_NAME
+
+        function check_pipeline_queue() {
+          while true; do
+            if kubectl get configmap "${CONFIGMAP_LOCK_NAME}" 2>/dev/null; then
+              echo "[INFO] Another pipeline is already running. Waiting in queue..."
+              sleep 10
+            else
+              kubectl create configmap "${CONFIGMAP_LOCK_NAME}" \
+                --from-literal=lock="${PIPELINE_RUN_NAME}"
+              break
+            fi
+          done
+        }
+
+        function release_pipeline_queue() {
+          local current_pipeline_run
+          current_pipeline_run=$(
+            kubectl get configmap "${CONFIGMAP_LOCK_NAME}" -o jsonpath='{.data.lock}'
+          )
+          if [ "${current_pipeline_run}" == "${PIPELINE_RUN_NAME}" ]; then
+            kubectl delete configmap "${CONFIGMAP_LOCK_NAME}" --ignore-not-found --force
+          fi
+        }
+
+        function tekton_queue() {
+          if [[ "${ACTION}" == "check" ]]; then
+            check_pipeline_queue
+          elif [[ "${ACTION}" == "release" ]]; then
+            release_pipeline_queue
+          else
+            echo "[INFO] Mocking the Tekton queue"
+          fi
+        }
+
+        function main() {
+          tekton_queue
+        }
+
+        main "$@"

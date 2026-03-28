@@ -1,0 +1,546 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: registry-regulations-build
+spec:
+  description: The following pipeline can be used to build registry-regulations repository.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: triggered_by_gerrit_event
+      description: Left false if not triggered by Gerrit event to skip gerrit-notify and gerrit-result tasks
+      type: string
+      default: "false"
+    - name: gerrit_project
+      type: string
+      default: "registry-regulations"
+    - name: gerrit_refspec
+      description: Specify commit number to build required version
+      type: string
+      default: "master"
+    - name: gerrit_change_number
+      description: Skip if not triggered by Gerrit event
+      type: string
+      default: "*"
+    - name: gerrit_patchset_number
+      description: Skip if not triggered by Gerrit event
+      type: string
+      default: "*"
+    - name: pipeline_run_url
+      description: The link to the Tekton Dashboard or Openshift Pipelines to return in Gerrit comments depends on .Values.tekton-dashboard.dashboard.enabled value
+      type: string
+      default: {{ template "admin-tools.dashboardUrl" . }}
+  tasks:
+    - name: check-tekton-queue
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: pipeline_name
+          value: $(context.pipeline.name)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+        - name: pipeline_queue_action
+          value: "check"
+      taskRef:
+        kind: Task
+        name: tekton-queue
+      workspaces:
+        - name: source
+          workspace: source
+    - name: gerrit-notify
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: ssh_gerrit_command
+          value: >-
+            review --message 'Build Started
+            $(params.pipeline_run_url)/$(context.pipelineRun.name)'
+            $(params.gerrit_change_number),$(params.gerrit_patchset_number)
+      runAfter:
+        - check-tekton-queue
+      taskRef:
+        kind: Task
+        name: gerrit-ssh-cmd
+      when:
+        - input: $(params.triggered_by_gerrit_event)
+          operator: in
+          values: ["true"]
+      workspaces:
+        - name: source
+          workspace: source
+    - name: create-workspace-configmap
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+        - name: configmap_action
+          value: "create"
+      runAfter:
+        - check-tekton-queue
+      taskRef:
+        kind: Task
+        name: workspace-configmap
+      workspaces:
+        - name: source
+          workspace: source
+    - name: init-docker-registry
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - check-tekton-queue
+      taskRef:
+        kind: Task
+        name: init-docker-registry
+      workspaces:
+        - name: source
+          workspace: source
+    - name: init-redash-api-keys
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - check-tekton-queue
+      taskRef:
+        kind: Task
+        name: init-redash-api-keys
+      workspaces:
+        - name: source
+          workspace: source
+    - name: registry-regulations-validation
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+        - name: gerrit_refspec
+          value: $(params.gerrit_refspec)
+        - name: gerrit_change_number
+          value: $(params.gerrit_change_number)
+      runAfter:
+        - check-tekton-queue
+      taskRef:
+        kind: Task
+        name: registry-regulations-validation
+      workspaces:
+        - name: source
+          workspace: source
+    - name: knative-functions
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - init-docker-registry
+        - registry-regulations-validation
+      taskRef:
+        kind: Task
+        name: knative-functions
+      workspaces:
+        - name: source
+          workspace: source
+    - name: create-redash-roles
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - init-redash-api-keys
+        - registry-regulations-validation
+      taskRef:
+        kind: Task
+        name: create-redash-roles
+      workspaces:
+        - name: source
+          workspace: source
+    - name: restore-redash-admin-state
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - init-redash-api-keys
+        - registry-regulations-validation
+        - create-redash-roles
+      taskRef:
+        kind: Task
+        name: restore-redash-admin-state
+      workspaces:
+        - name: source
+          workspace: source
+    - name: update-registry-logos
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - registry-regulations-validation
+        - knative-functions
+      taskRef:
+        kind: Task
+        name: update-registry-logos
+      workspaces:
+        - name: source
+          workspace: source
+    - name: update-i18n-bundles
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - registry-regulations-validation
+        - update-registry-logos
+      taskRef:
+        kind: Task
+        name: update-i18n-bundles
+      workspaces:
+        - name: source
+          workspace: source
+    - name: deploy-bp-webservice-gateway
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+        - name: dns_wildcard
+          value: '{{ .Values.dnsWildcard }}'
+      runAfter:
+        - registry-regulations-validation
+        - update-i18n-bundles
+      taskRef:
+        kind: Task
+        name: deploy-bp-webservice-gateway
+      workspaces:
+        - name: source
+          workspace: source
+    - name: upload-global-vars-changes
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+      runAfter:
+        - create-workspace-configmap
+        - registry-regulations-validation
+      taskRef:
+        kind: Task
+        name: upload-global-vars-changes
+      workspaces:
+        - name: source
+          workspace: source
+    - name: configure-business-process-ext-integrations
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+      runAfter:
+        - create-workspace-configmap
+        - registry-regulations-validation
+        - upload-global-vars-changes
+      taskRef:
+        kind: Task
+        name: configure-business-process-ext-integrations
+      workspaces:
+        - name: source
+          workspace: source
+    - name: update-registry-settings
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - registry-regulations-validation
+      taskRef:
+        kind: Task
+        name: update-registry-settings
+      workspaces:
+        - name: source
+          workspace: source
+    - name: update-keycloak-theme-on-login-page
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - registry-regulations-validation
+        - update-registry-settings
+      taskRef:
+        kind: Task
+        name: update-keycloak-theme-on-login-page
+      workspaces:
+        - name: source
+          workspace: source
+    - name: create-keycloak-roles
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+      runAfter:
+        - create-workspace-configmap
+        - registry-regulations-validation
+        - configure-business-process-ext-integrations
+      taskRef:
+        kind: Task
+        name: create-keycloak-roles
+      workspaces:
+        - name: source
+          workspace: source
+    - name: update-bp-grouping
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - registry-regulations-validation
+        - update-keycloak-theme-on-login-page
+      taskRef:
+        kind: Task
+        name: update-bp-grouping
+      workspaces:
+        - name: source
+          workspace: source
+    - name: upload-business-process-changes
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - registry-regulations-validation
+        - update-bp-grouping
+      taskRef:
+        kind: Task
+        name: upload-business-process-changes
+      workspaces:
+        - name: source
+          workspace: source
+    - name: create-permissions-business-process
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - registry-regulations-validation
+        - upload-business-process-changes
+      taskRef:
+        kind: Task
+        name: create-permissions-business-process
+      workspaces:
+        - name: source
+          workspace: source
+    - name: upload-form-changes
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - registry-regulations-validation
+      taskRef:
+        kind: Task
+        name: upload-form-changes
+      workspaces:
+        - name: source
+          workspace: source
+    - name: create-redash-reports
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - init-redash-api-keys
+        - registry-regulations-validation
+        - restore-redash-admin-state
+      taskRef:
+        kind: Task
+        name: create-redash-reports
+      workspaces:
+        - name: source
+          workspace: source
+    - name: import-excerpts
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - registry-regulations-validation
+        - upload-form-changes
+      taskRef:
+        kind: Task
+        name: import-excerpts
+      workspaces:
+        - name: source
+          workspace: source
+    - name: import-mock-integrations
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - registry-regulations-validation
+        - import-excerpts
+      taskRef:
+        kind: Task
+        name: import-mock-integrations
+      workspaces:
+        - name: source
+          workspace: source
+    - name: publish-notification-templates
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - registry-regulations-validation
+        - import-mock-integrations
+      taskRef:
+        kind: Task
+        name: publish-notification-templates
+      workspaces:
+        - name: source
+          workspace: source
+    - name: bpms-rollout
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+      runAfter:
+        - upload-global-vars-changes
+        - configure-business-process-ext-integrations
+        - create-keycloak-roles
+        - upload-business-process-changes
+        - create-permissions-business-process
+      taskRef:
+        kind: Task
+        name: bpms-rollout
+      workspaces:
+        - name: source
+          workspace: source
+    - name: deploy-data-model
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - init-docker-registry
+        - bpms-rollout
+      taskRef:
+        kind: Task
+        name: trigger-data-model-pipeline
+      workspaces:
+        - name: source
+          workspace: source
+    - name: publish-geoserver-configuration
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      runAfter:
+        - deploy-data-model
+      taskRef:
+        kind: Task
+        name: publish-geoserver-configuration
+      workspaces:
+        - name: source
+          workspace: source
+  finally:
+    - name: delete-workspace-configmap
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+        - name: configmap_action
+          value: "delete"
+      taskRef:
+        kind: Task
+        name: workspace-configmap
+      workspaces:
+        - name: source
+          workspace: source
+    - name: gerrit-result
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: ssh_gerrit_command
+          value: >-
+            review --message 'Build $(tasks.status)
+            $(params.pipeline_run_url)/$(context.pipelineRun.name)'
+            $(params.gerrit_change_number),$(params.gerrit_patchset_number)
+      taskRef:
+        kind: Task
+        name: gerrit-ssh-cmd
+      when:
+        - input: $(params.triggered_by_gerrit_event)
+          operator: in
+          values: ["true"]
+        - input: $(tasks.registry-regulations-validation.results.stepStatus)
+          operator: in
+          values: ["0"]
+      workspaces:
+        - name: source
+          workspace: source
+    - name: gerrit-result-unstable
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: ssh_gerrit_command
+          value: >-
+            review --message 'Build Unstable because of
+            registry-regulations-validation step fails
+            $(params.pipeline_run_url)/$(context.pipelineRun.name)'
+            $(params.gerrit_change_number),$(params.gerrit_patchset_number)
+      taskRef:
+        kind: Task
+        name: gerrit-ssh-cmd
+      when:
+        - input: $(params.triggered_by_gerrit_event)
+          operator: in
+          values: ["true"]
+        - input: "$(tasks.status)"
+          operator: in
+          values: ["Succeeded"]
+        - input: $(tasks.registry-regulations-validation.results.stepStatus)
+          operator: notin
+          values: ["0"]
+      workspaces:
+        - name: source
+          workspace: source
+    - name: release-tekton-queue
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: pipeline_name
+          value: $(context.pipeline.name)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+        - name: pipeline_queue_action
+          value: "release"
+      taskRef:
+        kind: Task
+        name: tekton-queue
+      workspaces:
+        - name: source
+          workspace: source
+  workspaces:
+    - description: The workspaces which can be used to build registry-regulations repository.
+      name: source
+{{- end }}

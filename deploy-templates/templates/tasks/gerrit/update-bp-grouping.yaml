@@ -1,0 +1,129 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: update-bp-grouping
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to update bp-grouping.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to update bp-grouping.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+  steps:
+    - name: update-bp-grouping
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GERRIT_PROJECT
+          value: $(params.gerrit_project)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+        STAGE_FOLDER_NAME="bp-grouping"
+        STAGE_NAME="update-bp-grouping"
+        BP_GROUPING_FILE_PATH="${STAGE_FOLDER_NAME}/bp-grouping.yml"
+        CLI_OPT="--file=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}"
+
+        declare STAGE_STATE_CHANGED
+        readonly NAMESPACE REGISTRY_REGULATIONS_CLI_JAR REGISTRY_REGULATION_REPOSITORY_NAME \
+          STAGE_FOLDER_NAME STAGE_NAME BP_GROUPING_FILE_PATH CLI_OPT
+
+        function clone_registry_regulations_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        function update_bp_grouping_configmap() {
+          local bp_grouping_configmap_name bp_grouping_configmap_yml_content
+          bp_grouping_configmap_name="bp-grouping"
+
+          echo "[INFO] Updating ${bp_grouping_configmap_name} configmap"
+          # Add indents to each line, convert newline characters into "\\n" and remove quotation marks
+          bp_grouping_configmap_yml_content="bp-grouping:\\n$(sed 's/\"//g' "${BP_GROUPING_FILE_PATH}" | awk '{printf "  %s\\n", $0}' | tr -d '\n')"
+
+          kubectl patch configmap "${bp_grouping_configmap_name}" --type merge \
+          --patch "{\"data\": {\"bp-grouping.yml\": \"${bp_grouping_configmap_yml_content}\"}}"
+
+          echo "The ${bp_grouping_configmap_name} configmap have been successfully updated"
+        }
+
+        function update_bp_grouping() {
+          clone_registry_regulations_repository
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+
+          echo "[INFO] Looking for the latest changes in ${STAGE_FOLDER_NAME} directory..."
+          if [[ "$(is_stage_state_changed)" == "true" ]]; then
+            if [[ -f "${BP_GROUPING_FILE_PATH}" ]]; then
+              update_bp_grouping_configmap
+            fi
+            save_stage_state
+          elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+            echo "[INFO] Skipping ${STAGE_NAME} stage due to no changes"
+          else
+            echo "[ERROR] Failed to retrieve ${STAGE_NAME} stage status" >&2
+            exit 1
+          fi
+
+          popd >/dev/null || exit 1
+        }
+
+        function main() {
+          update_bp_grouping
+        }
+
+        main "$@"
+{{- end }}

@@ -1,0 +1,112 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: rollback-data-services-repositories-commits
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to rollback data services repositories commits.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to rollback data services repositories commits.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: rollback-data-services-repositories-commits
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        DATA_COMPONENTS=("bp-webservice-gateway" "registry-model" "registry-rest-api"
+          "registry-soap-api")
+        GERRIT_HOST=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+        GERRIT_SSH_PORT=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+        GERRIT_SSH_SECRET_NAME="gerrit-ciuser-sshkey"
+        GERRIT_USERNAME=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+        readonly DATA_COMPONENTS GERRIT_HOST GERRIT_SSH_PORT GERRIT_SSH_SECRET_NAME \
+          GERRIT_USERNAME
+
+        function remove_build_configs() {
+          local build_config_name is_build_config_exists
+
+          for data_component in "${DATA_COMPONENTS[@]}"; do
+            build_config_name="${data_component}-master"
+            is_build_config_exists=$(kubectl get buildconfig "${build_config_name}" --ignore-not-found)
+            is_build_config_exists=$(echo "${is_build_config_exists}" | tr -d ' ')
+            if [[ "${is_build_config_exists}" != "" ]]; then
+              echo "[INFO] Deleting BuildConfig - ${build_config_name}"
+              kubectl delete buildconfig "${build_config_name}" || true
+            else
+              echo "[INFO] There is no buildconfig - ${build_config_name}"
+            fi
+          done
+        }
+
+        function clone_data_components_repositories() {
+          kubectl get secret "${GERRIT_SSH_SECRET_NAME}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' > "$(pwd)/id_rsa" \
+            && chmod 400 "$(pwd)/id_rsa"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa"
+          export GIT_SSH_COMMAND
+
+          for data_component in "${DATA_COMPONENTS[@]}"; do
+            echo "[INFO] Cloning repository - ${data_component}"
+            git clone "ssh://${GERRIT_USERNAME}@${GERRIT_HOST}:${GERRIT_SSH_PORT}/${data_component}"
+          done
+        }
+
+        function set_git_config() {
+          echo "[INFO] Setting git global config"
+          git config --global user.email "${GERRIT_USERNAME}@epam.com"
+          git config --global user.name "${GERRIT_USERNAME}"
+          git config --global push.default matching
+        }
+
+        function reset_hard_to_default_commit() {
+          local current_commit_message
+          set_git_config
+          for data_component in "${DATA_COMPONENTS[@]}"; do
+            pushd "${data_component}"
+            current_commit_message=$(git log -1 --format=%s)
+            if [[ "${current_commit_message}" == *"generated"* ]]; then
+              echo "[INFO] Hard reset to the previous commit"
+              git reset --hard HEAD~1
+              echo "[INFO] Force pushing previous commit"
+              git push --force origin master
+            else
+              echo "[INFO] Nothing to rollback in repository - ${data_component}"
+            fi
+            popd
+          done
+        }
+
+        function rollback_data_services_repositories_commits() {
+          remove_build_configs
+          clone_data_components_repositories
+          reset_hard_to_default_commit
+        }
+
+        function main() {
+          rollback_data_services_repositories_commits
+        }
+
+        main "$@"
+{{- end }}

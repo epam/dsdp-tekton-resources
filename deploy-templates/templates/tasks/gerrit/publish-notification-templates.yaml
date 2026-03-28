@@ -1,0 +1,179 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: publish-notification-templates
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to publish templates to notification service.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to publish templates to notification service.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+  steps:
+    - name: recreate-registry-regulations
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GERRIT_PROJECT
+          value: $(params.gerrit_project)
+      script: |
+        #!/bin/bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        STAGE_FOLDER_NAME="notifications"
+        STAGE_NAME="publish-notification-templates"
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+        NOTIFICATION_TEMPLATE_PUBLISHER_JAR="/utilities/notification-template-publisher/notification-template-publisher.jar"
+        CLI_OPT="--file=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}"
+        NOTIFICATION_SERVICE_URL="http://ddm-notification-service:8080"
+
+        declare CLI_OPT STAGE_STATE_CHANGED
+        readonly NAMESPACE STAGE_FOLDER_NAME STAGE_NAME REGISTRY_REGULATIONS_CLI_JAR REGISTRY_REGULATION_REPOSITORY_NAME \
+                 NOTIFICATION_TEMPLATE_PUBLISHER_JAR NOTIFICATION_SERVICE_URL
+
+        function clone_registry_regulations_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+             java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        function get_keycloak_client_access_token() {
+          local realm client_id client_secret url token_endpoint token
+
+          realm=$(kubectl get keycloakrealm admin \
+            --template='{{ "{{" }} .spec.realmName {{ "}}" }}')
+          client_id=$(kubectl get keycloakclient cicd-deployer \
+            --template='{{ "{{" }} .spec.clientId {{ "}}" }}')
+          client_secret=$(kubectl get secret keycloak-client-cicd-deployer-secret \
+            --template='{{ "{{" }} .data.clientSecret | base64decode {{ "}}" }}')
+          url=$(kubectl get keycloak main \
+            --template='{{ "{{" }} .spec.url {{ "}}" }}')
+          token_endpoint="${url}/auth/realms/${realm}/protocol/openid-connect/token"
+          echo "[INFO] Retrieving Keycloak token..." >&2
+          token=$(curl \
+            --retry 5 \
+            --retry-delay 10 \
+            --retry-max-time 60 \
+            --request POST \
+            --header 'Content-Type: application/x-www-form-urlencoded' \
+            --data "grant_type=client_credentials&client_id=${client_id}&client_secret=${client_secret}" \
+            --url "${token_endpoint}" | jq -r .access_token)
+          if [[ ${token} == null ]]; then
+            echo "[ERROR] Keycloak token for client cicd-deployer has not been received" >&2
+            exit 1
+          else
+            echo "${token}"
+          fi
+        }
+
+        function push_templates() {
+            local global_region available_channels access_token
+
+            global_region=$(helm get values registry-configuration \
+                  | grep "global.region" | cut -d ':' -f2 | xargs)
+
+            access_token=$(get_keycloak_client_access_token)
+
+            if [ "$global_region" == "ua" ]; then
+                available_channels="email,inbox,diia"
+            else
+                available_channels="email,inbox"
+            fi
+
+            echo  "[INFO] Publishing of notification templates"
+
+            {
+                java -jar "${NOTIFICATION_TEMPLATE_PUBLISHER_JAR}" \
+                    --notification-service.url="${NOTIFICATION_SERVICE_URL}" \
+                    --thirdPartySystems.accessToken="${access_token}" \
+                    --app.channels-available="${available_channels}" \
+                    --notification_templates
+            } || {
+                echo "[ERROR] Notification templates publishing failed"
+                exit 1
+            }
+
+            echo "[INFO] Notification templates have been published"
+
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        trap clean_files EXIT
+
+        function publish_notification_templates() {
+          clone_registry_regulations_repository
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+          echo "[INFO] Looking for the latest changes in ${STAGE_FOLDER_NAME} directory..."
+          if [[ "$(is_stage_state_changed)" == "true" ]]; then
+            push_templates
+            save_stage_state
+          elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+            echo "[INFO] Skipping ${STAGE_NAME} stage due to no changes"
+          else
+            echo "[ERROR] Filed to retrieve ${STAGE_NAME} stage status" >&2
+            exit 1
+          fi
+
+          popd >/dev/null || exit 1
+        }
+
+        function main() {
+          publish_notification_templates
+        }
+
+        main "$@"
+{{- end }}

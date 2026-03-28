@@ -1,0 +1,208 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: registry-regulations-code-review
+spec:
+  description: >-
+    The following pipeline can be used to check code review for the
+    registry-regulations repository.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: triggered_by_gerrit_event
+      description: Left false if not triggered by Gerrit event to skip gerrit-notify and gerrit-results tasks
+      type: string
+      default: "false"
+    - name: gerrit_project
+      type: string
+      default: "registry-regulations"
+    - name: gerrit_refspec
+      description: Specify commit number to build required version
+      type: string
+      default: "master"
+    - name: gerrit_change_number
+      description: Used here for temporary version candidate database name
+      type: string
+      default: 'temp'
+    - name: gerrit_patchset_number
+      description: Used here for log messages only
+      type: string
+      default: '*'
+    - name: pipeline_run_url
+      description: The link to the Tekton Dashboard or Openshift Pipelines to return in Gerrit comments depends on .Values.tekton-dashboard.dashboard.enabled value
+      type: string
+      default: {{ template "admin-tools.dashboardUrl" . }}
+  tasks:
+    - name: check-tekton-queue
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: pipeline_name
+          value: $(context.pipeline.name)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+        - name: pipeline_queue_action
+          value: "check"
+      taskRef:
+        kind: Task
+        name: tekton-queue
+      workspaces:
+        - name: source
+          workspace: source
+    - name: gerrit-notify
+      taskRef:
+        kind: Task
+        name: gerrit-ssh-cmd
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: ssh_gerrit_command
+          value: >-
+            review --verified 0 --message 'Build Started
+            $(params.pipeline_run_url)/$(context.pipelineRun.name)'
+            $(params.gerrit_change_number),$(params.gerrit_patchset_number)
+      runAfter:
+        - check-tekton-queue
+      when:
+        - input: $(params.triggered_by_gerrit_event)
+          operator: in
+          values: ["true"]
+      workspaces:
+        - name: source
+          workspace: source
+    - name: registry-regulations-validation
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+        - name: gerrit_refspec
+          value: $(params.gerrit_refspec)
+        - name: gerrit_change_number
+          value: $(params.gerrit_change_number)
+      runAfter:
+        - gerrit-notify
+      taskRef:
+        kind: Task
+        name: registry-regulations-validation
+      workspaces:
+        - name: source
+          workspace: source
+    - name: create-version-candidate-database
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+        - name: gerrit_refspec
+          value: $(params.gerrit_refspec)
+        - name: gerrit_change_number
+          value: $(params.gerrit_change_number)
+      runAfter:
+        - gerrit-notify
+        - registry-regulations-validation
+      taskRef:
+        kind: Task
+        name: create-version-candidate-database
+      workspaces:
+        - name: source
+          workspace: source
+  finally:
+    - name: gerrit-vote-success
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: ssh_gerrit_command
+          value: >-
+            review --verified +1 --message 'Build Successful
+            $(params.pipeline_run_url)/$(context.pipelineRun.name) : SUCCESS'
+            $(params.gerrit_change_number),$(params.gerrit_patchset_number)
+      taskRef:
+        kind: Task
+        name: gerrit-ssh-cmd
+      when:
+        - input: $(params.triggered_by_gerrit_event)
+          operator: in
+          values: ["true"]
+        - input: "$(tasks.status)"
+          operator: in
+          values: ["Succeeded"]
+        - input: $(tasks.registry-regulations-validation.results.stepStatus)
+          operator: in
+          values: ["0"]
+      workspaces:
+        - name: source
+          workspace: source
+    - name: gerrit-vote-unstable
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: ssh_gerrit_command
+          value: >-
+            review --verified +1 --message 'Build Unstable because of
+            registry-regulations-validation step fails
+            $(params.pipeline_run_url)/$(context.pipelineRun.name) : UNSTABLE'
+            $(params.gerrit_change_number),$(params.gerrit_patchset_number)
+      taskRef:
+        kind: Task
+        name: gerrit-ssh-cmd
+      when:
+        - input: $(params.triggered_by_gerrit_event)
+          operator: in
+          values: ["true"]
+        - input: "$(tasks.status)"
+          operator: in
+          values: ["Succeeded"]
+        - input: $(tasks.registry-regulations-validation.results.stepStatus)
+          operator: notin
+          values: ["0"]
+      workspaces:
+        - name: source
+          workspace: source
+    - name: gerrit-vote-failure
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: ssh_gerrit_command
+          value: >-
+            review --verified -1 --message 'Build Failed
+            $(params.pipeline_run_url)/$(context.pipelineRun.name) : FAILED'
+            $(params.gerrit_change_number),$(params.gerrit_patchset_number)
+      taskRef:
+        kind: Task
+        name: gerrit-ssh-cmd
+      when:
+        - input: $(params.triggered_by_gerrit_event)
+          operator: in
+          values: ["true"]
+        - input: "$(tasks.status)"
+          operator: in
+          values: ["Failed"]
+      workspaces:
+        - name: source
+          workspace: source
+    - name: release-tekton-queue
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: pipeline_name
+          value: $(context.pipeline.name)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+        - name: pipeline_queue_action
+          value: "release"
+      taskRef:
+        kind: Task
+        name: tekton-queue
+      workspaces:
+        - name: source
+          workspace: source
+  workspaces:
+    - description: >-
+        The workspaces which can be used to check code review for the
+        registry-regulations repository.
+      name: source
+{{- end }}

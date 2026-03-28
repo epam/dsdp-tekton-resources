@@ -1,0 +1,43 @@
+{{- $server := .Values.gitServer }}
+{{- if and (eq $server.provider "gitlab" ) (has $server.provider $.Values.global.gitProviders) }}
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: {{ $server.provider }}-build-template
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+spec:
+  params:
+    - name: gitrevision
+    - name: gitrepositoryurl
+    - name: gitrepositoryname
+    - name: gitfullrepositoryname
+    - name: commitMessage
+      description: Commit message
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1
+      kind: PipelineRun
+      metadata:
+        generateName: $(tt.params.gitrepositoryname)-build-
+        annotations:
+          argocd.argoproj.io/compare-options: IgnoreExtraneous
+      spec:
+        taskRunTemplate:
+          serviceAccountName: pipeline
+        pipelineRef:
+          name: $(tt.params.gitrepositoryname)-build
+        params:
+          - name: git-source-url
+            value: $(tt.params.gitrepositoryurl)
+          - name: git-source-revision
+            value: $(tt.params.gitrevision)
+          - name: gitfullrepositoryname
+            value: $(tt.params.gitfullrepositoryname)
+          - name: COMMIT_MESSAGE
+            value: $(tt.params.commitMessage)
+        timeouts:
+          pipeline: 24h0m0s
+        workspaces:
+          - emptyDir: {}
+            name: source
+{{- end }}

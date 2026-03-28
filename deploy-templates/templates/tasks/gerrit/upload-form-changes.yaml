@@ -1,0 +1,234 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: upload-form-changes
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to upload form-changes.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to upload form-changes.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+  steps:
+    - name: upload-form-changes
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GERRIT_PROJECT
+          value: $(params.gerrit_project)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        if [[ "${LOG_LEVEL:-info}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+        REGISTRY_REGULATION_DIR="$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+
+        STAGE_FOLDER_NAME="forms"
+        STAGE_NAME="upload-form-changes"
+        FORM_PROVIDER_URL="http://form-schema-provider:8080/api/forms"
+        CLI_OPT="--file-detailed=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}"
+
+        declare -a CHANGED_FILES DELETED_FILES TOKEN
+
+        readonly NAMESPACE REGISTRY_REGULATIONS_CLI_JAR REGISTRY_REGULATION_REPOSITORY_NAME \
+          REGISTRY_REGULATION_DIR STAGE_FOLDER_NAME STAGE_NAME FORM_PROVIDER_URL CLI_OPT
+
+        function clone_registry_regulations_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        function is_stage_state_changed() {
+          local -a all_changed_files all_deleted_files
+          local plan_output
+
+          echo "[INFO] Checking if the stage status has changed since the previous run."
+          plan_output=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}"
+          )
+        
+          all_changed_files=$(echo "${plan_output}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+        
+          all_deleted_files=$(echo "${plan_output}" \
+            | awk -F'PlanDeletedExecutionStart ' '{print $2}' \
+            | awk -F' PlanDeletedExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+        
+          IFS=',' read -r -a changed_files_array <<< "${all_changed_files}"
+          for file in "${changed_files_array[@]}"; do
+            if [[ "${file}" != *".gitkeep"* ]]; then
+              CHANGED_FILES+=("${REGISTRY_REGULATION_DIR}/${file}")
+            fi
+          done
+        
+          IFS=',' read -r -a deleted_files_array <<< "${all_deleted_files}"
+          for file in "${deleted_files_array[@]}"; do
+            if [[ -n "${file}" && "${file}" != *".gitkeep"* ]]; then
+              form_name=$(basename "${file}" .json)
+              DELETED_FILES+=("${form_name}")
+            fi
+          done
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          echo "[INFO] The new state of the ${STAGE_NAME} stage has been successfully saved"
+        }
+
+        function get_keycloak_client_access_token() {
+          local realm client_id client_secret url token_endpoint token
+
+          realm=$(kubectl get keycloakrealm admin \
+            --template='{{ "{{" }} .spec.realmName {{ "}}" }}')
+          client_id=$(kubectl get keycloakclient cicd-deployer \
+            --template='{{ "{{" }} .spec.clientId {{ "}}" }}')
+          client_secret=$(kubectl get secret keycloak-client-cicd-deployer-secret \
+            --template='{{ "{{" }} .data.clientSecret | base64decode {{ "}}" }}')
+          url=$(kubectl get keycloak main \
+            --template='{{ "{{" }} .spec.url {{ "}}" }}')
+          token_endpoint="${url}/auth/realms/${realm}/protocol/openid-connect/token"
+          echo "[INFO] Retrieving Keycloak token..." >&2
+          token=$(curl \
+            --retry 5 \
+            --retry-delay 10 \
+            --retry-max-time 60 \
+            --request POST \
+            --header 'Content-Type: application/x-www-form-urlencoded' \
+            --data "grant_type=client_credentials&client_id=${client_id}&client_secret=${client_secret}" \
+            --url "${token_endpoint}" | jq -r .access_token)
+          if [[ ${token} == null ]]; then
+            echo "[ERROR] Keycloak token for client cicd-deployer has not been received" >&2
+            exit 1
+          else
+            echo "${token}"
+          fi
+        }
+
+        function deploy_form() {
+          local file form_json_content form_name exists_response_code
+          file="$1"
+          form_json_content=$(cat "${file}")
+          form_name=$(echo "${form_json_content}" | jq -r ".name")
+
+          echo "[INFO] Check if form ${form_name} already exists using form name"
+          exists_response_code=$(curl --silent --request GET \
+            --write-out "%{http_code}" --output /dev/null \
+            --header "X-Access-Token: ${TOKEN}" \
+            "${FORM_PROVIDER_URL}/${form_name}")
+
+          if [[ "${exists_response_code}" -eq 200 ]]; then
+            echo "[INFO] The form ${form_name} exists. Required action is update"
+            update_form "${form_json_content}" "${form_name}"
+          else
+            echo "[INFO] Form ${form_name} does not exist. Required action is create"
+            create_form "${form_json_content}"
+          fi
+        }
+
+        function update_form() {
+          local form_json_content form_name
+          form_json_content="$1"
+          form_name="$2"
+
+          curl --silent --request PUT --header "Content-Type: application/json; charset=utf-8" \
+            --header "X-Access-Token: ${TOKEN}" --data "${form_json_content}" \
+            "${FORM_PROVIDER_URL}/${form_name}"
+        }
+
+        function create_form() {
+          local form_json_content
+          form_json_content="$1"
+
+          curl --silent --request POST --header "Content-Type: application/json; charset=utf-8" \
+            --header "X-Access-Token: ${TOKEN}" --data "${form_json_content}" \
+            "${FORM_PROVIDER_URL}"
+        }
+        
+        function delete_form() {
+          local form_name response_code
+          form_name="$1"
+        
+          echo "[INFO] Deleting form ${form_name}"
+          response_code=$(curl --silent \
+            --request DELETE \
+            --write-out "%{http_code}" \
+            --output /dev/null \
+            --header "X-Access-Token: ${TOKEN}" \
+            "${FORM_PROVIDER_URL}/${form_name}")
+        
+          if [[ "${response_code}" -eq 204 ]]; then
+            echo "[INFO] Form ${form_name} successfully deleted"
+          else
+            echo "[ERROR] Failed to delete form ${form_name}. HTTP: ${response_code}"
+            exit 1
+          fi
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_DIR}"
+        }
+
+        trap clean_files EXIT
+
+        function upload_form_changes() {
+          clone_registry_regulations_repository
+          is_stage_state_changed
+          if [[ -n "${CHANGED_FILES[*]}" || -n "${DELETED_FILES[*]}" ]]; then
+            TOKEN=$(get_keycloak_client_access_token)
+
+            for file in "${CHANGED_FILES[@]}"; do
+              deploy_form "${file}"
+            done
+            for form_name in "${DELETED_FILES[@]}"; do
+              delete_form "${form_name}"
+            done
+            save_stage_state
+          else
+            echo "[INFO] Skipping stage ${STAGE_NAME} due to no changes"
+          fi
+        }
+
+        function main() {
+          upload_form_changes
+        }
+
+        main "$@"
+{{- end }}

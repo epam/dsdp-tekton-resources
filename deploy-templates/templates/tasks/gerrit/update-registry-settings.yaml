@@ -1,0 +1,170 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: update-registry-settings
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to update registry settings.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to update registry settings.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+  steps:
+    - name: update-registry-settings
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GERRIT_PROJECT
+          value: $(params.gerrit_project)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+        STAGE_FOLDER_NAME="settings"
+        STAGE_NAME="update-registry-settings"
+        SETTINGS_FILE_PATH="${STAGE_FOLDER_NAME}/settings.yml"
+
+        declare CLI_OPT STAGE_STATE_CHANGED
+        readonly NAMESPACE SETTINGS_FILE_PATH STAGE_FOLDER_NAME STAGE_NAME \
+          REGISTRY_REGULATION_REPOSITORY_NAME
+
+        function clone_registry_regulations_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        function is_stage_state_changed() {
+          CLI_OPT="--file=$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/${STAGE_FOLDER_NAME}"
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function save_stage_state() {
+          CLI_OPT="--file=$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/${STAGE_FOLDER_NAME}"
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        function update_keycloak_authflows() {
+          local -A authflows
+          local authenticator_name cr_name authenticator_index_in_authflow title titleFull
+          authflows=(
+            ["citizen-portal-dso-citizen-auth-flow"]="ds-citizen-authenticator"
+            ["id-gov-ua-officer"]="id-gov-ua-officer-authenticator"
+            ["officer-portal-dso-officer-auth-flow"]="ds-officer-authenticator"
+          )
+          title=$(
+            yq r "${SETTINGS_FILE_PATH}" 'settings.general.title' \
+            | awk '{ gsub ("\047", "’"); print }'
+          )
+          titleFull=$(
+            yq r "${SETTINGS_FILE_PATH}" 'settings.general.titleFull'\
+            | awk '{ gsub ("\047", "’"); print }'
+          )
+
+          for key in "${!authflows[@]}"; do
+            cr_name="${key}"
+            authenticator_name="${authflows[${key}]}"
+            if kubectl get keycloakauthflows.v1.edp.epam.com "${cr_name}" >/dev/null 2>&1; then
+              authenticator_index_in_authflow=$(
+                kubectl get keycloakauthflows.v1.edp.epam.com "${cr_name}" -o json \
+                | jq '.spec.authenticationExecutions | map(.authenticator == "'"${authenticator_name}"'") | index(true)'
+              )
+              kubectl patch keycloakauthflows.v1.edp.epam.com "${cr_name}" --type='json' \
+                --patch="[{'op': 'replace', 'path': '/spec/authenticationExecutions/${authenticator_index_in_authflow}/authenticatorConfig/config/title', 'value': '${title}'}]"
+              kubectl patch keycloakauthflows.v1.edp.epam.com "${cr_name}" --type='json' \
+                --patch="[{'op': 'replace', 'path': '/spec/authenticationExecutions/${authenticator_index_in_authflow}/authenticatorConfig/config/titleFull', 'value': '${titleFull}'}]"
+            else
+              echo "Skipping resource keycloakauthflows.v1.edp.epam.com ${cr_name}. It's not exist."
+            fi
+          done
+        }
+
+        function update_registry_settings_js_configmap() {
+          local registry_settings_js_configmap_name settings_file_data_in_json_format
+          registry_settings_js_configmap_name="registry-settings-js"
+          settings_file_data_in_json_format=$(
+            yq r "${SETTINGS_FILE_PATH}" --tojson \
+            | awk '{ gsub (/\047/, "\\\\\047"); gsub (/"/, "\047"); print }'
+          )
+
+          kubectl patch configmap "${registry_settings_js_configmap_name}" --type merge \
+            --patch "{\"data\": {\"registry-settings.js\":\"const REGISTRY_SETTINGS = ${settings_file_data_in_json_format};\"}}"
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        trap clean_files EXIT
+
+        function update_registry_settings() {
+          clone_registry_regulations_repository
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+
+          echo "[INFO] Looking for the latest changes in ${STAGE_FOLDER_NAME} directory..."
+          if [[ "$(is_stage_state_changed)" == "true" ]]; then
+            if [[ -f "${SETTINGS_FILE_PATH}" ]]; then
+              update_keycloak_authflows
+              update_registry_settings_js_configmap
+            fi
+            save_stage_state
+          elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+            echo "[INFO] Skipping ${STAGE_NAME} stage due to no changes"
+          else
+            echo "[ERROR] Filed to retrieve ${STAGE_NAME} stage status" >&2
+            exit 1
+          fi
+
+          popd >/dev/null || exit 1
+        }
+
+        function main() {
+          update_registry_settings
+        }
+
+        main "$@"
+{{- end }}

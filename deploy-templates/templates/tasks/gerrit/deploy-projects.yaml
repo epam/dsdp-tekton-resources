@@ -1,0 +1,228 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: deploy-projects
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to deploy data components.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to deploy data components.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+  steps:
+    - name: deploy-projects
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GERRIT_PROJECT
+          value: $(params.gerrit_project)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+
+
+        data_component_type=("soap-api" "rest-api")
+
+        readonly NAMESPACE REGISTRY_REGULATION_REPOSITORY_NAME
+
+        declare -a data_component_type
+
+        function add_security_context_constraints() {
+          echo "[INFO] Adding Security Context Constraints to ${component_name}..."
+          local security_context_constraints
+          security_context_constraints=("anyuid" "privileged")
+
+          for scc in "${security_context_constraints[@]}"; do
+            oc adm policy add-scc-to-user "${scc}" \
+              -z "${component_name}" \
+              -n "${NAMESPACE}"
+          done
+          echo "[INFO] Security Context Constraints have been successfully added to ${component_name}"
+        }
+
+        function clone_component_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${component_name}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${component_name}"
+        }
+
+        function expose_search_condition() {
+          if grep -iRw "exposeSearchCondition" "data-model/" || true; then
+            echo "[INFO] The tag exposeSearchCondition presents in data-model"
+          else
+            echo "[INFO] Remove soap-api. No tag exposeSearchCondition in data-model"
+            for i in "${!data_component_type[@]}"; do
+                if [[ "${data_component_type[$i]}" == "soap-api" ]]; then
+                    unset 'data_component_type[i]'
+                fi
+            done
+          fi
+        }
+
+        function deploy_component() {
+           echo "[INFO] Deploying ${component_name}"
+           local codebase_branch component_version dns_wildcard artifacts_storage image_name nexus_pull_secret \
+                 trembita_ip_list cd_pipeline_name cd_pipeline_stage_name helm_set_values stage_name
+
+          local -A parameters_map
+
+          codebase_branch="${component_name}-master"
+
+          component_version=$(grep "<version>" "pom.xml" | awk 'NR==2{print $1}' | cut -d '>' -f2 | cut -d '<' -f1)
+          artifacts_storage=$(
+           helm get values registry-configuration | yq '.global.artifactsStorage'
+          )
+          dns_wildcard=$(
+           helm get values registry-configuration | yq '.global.dnsWildcard'
+          )
+          image_name=$(
+           kubectl get buildconfig "${codebase_branch}" \
+             -o jsonpath='{.spec.output.to.name}'
+          )
+          platform_keycloak_dns=$(
+           helm get values registry-configuration | yq '.keycloak.host'
+          )
+          platform_keycloak_custom_dns=$(
+           helm get values registry-configuration | yq '.keycloak.customHost'
+          )
+          if [[ "${artifacts_storage}" == "registry" ]]; then
+           nexus_pull_secret="nexus-docker-registry-namespaced"
+          else
+           nexus_pull_secret="platform-nexus-docker-registry-namespaced"
+          fi
+          cd_pipeline_name=$(
+           kubectl get configmap registry-pipeline-stage-name \
+             -o jsonpath='{.data.cdPipelineName}'
+          )
+          cd_pipeline_stage_name=$(
+           kubectl get configmap registry-pipeline-stage-name \
+             -o jsonpath='{.data.cdPipelineStageName}'
+          )
+          trembita_ip_list="$(
+          helm get values registry-configuration \
+          | yq e '.trembita.ipList' - -o=json \
+          | jq -r 'if type=="array" then join(",") else . end'
+          )"
+
+          if [[ "${trembita_ip_list}" == "null" ]];then
+           trembita_ip_list=""
+          else
+           trembita_ip_list="{${trembita_ip_list}}"
+          fi
+
+          stage_name=$(
+          helm get values registry-configuration | yq '.stageName'
+          )
+          parameters_map=(
+           ["dnsWildcard"]="${dns_wildcard}"
+           ["image.name"]="${image_name%:"${component_version}"}"
+           ["image.version"]="${component_version}"
+           ["version"]="${component_version}"
+           ["keycloak.url"]="https://${platform_keycloak_dns}/auth"
+           ["nexusPullSecret"]="${nexus_pull_secret}"
+           ["cdPipelineName"]="${cd_pipeline_name}"
+           ["cdPipelineStageName"]="${cd_pipeline_stage_name}"
+           ["keycloak.customHost"]="${platform_keycloak_custom_dns}"
+           ["trembita.ipList"]="${trembita_ip_list}"
+           ["stageName"]="${stage_name}"
+           ["namespace"]="${NAMESPACE}"
+           ["ciProject"]="${NAMESPACE}"
+          )
+
+          for key in "${!parameters_map[@]}"; do
+            helm_set_values+=" --set ${key}=${parameters_map[${key}]}"
+          done
+
+          (
+            pushd "deploy-templates" >/dev/null || exit 1
+            helm get values registry-configuration | tail -n +2 > "${component_name}-global-values.yaml"
+            helm_upgrade="helm upgrade --install ${component_name} ."
+            helm_upgrade+=" --wait --values ${component_name}-global-values.yaml"
+            helm_upgrade+=" --namespace ${NAMESPACE} ${helm_set_values}"
+            eval "${helm_upgrade}"
+
+            sleep 10
+            if oc wait "deployment/${component_name}-deployment" --for condition=available --timeout=10m; then
+                echo "[INFO] Deployment for ${component_name} is available."
+            else
+                echo "[ERROR]Deployment for ${component_name} isn't available in time! Please check manually."
+                exit 1
+            fi
+            popd >/dev/null || exit 1
+          ) &
+        }
+
+        function clean_files() {
+          local component_name
+          rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          for component in "${data_component_type[@]}";do
+            component_name="registry-${component}"
+            rm -rf "${component_name}"
+          done
+        }
+
+        trap clean_files EXIT
+
+        function deploy_services() {
+          local component_name
+
+          component_name="${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          clone_component_repository component_name
+          pushd "${component_name}" >/dev/null || exit 1
+          expose_search_condition
+          popd > /dev/null || exit 1
+
+          for component in "${data_component_type[@]}";do
+            component_name="registry-${component}"
+
+            clone_component_repository component_name
+
+            pushd "${component_name}" >/dev/null || exit 1
+
+            add_security_context_constraints component_name
+            deploy_component component_name
+
+            popd >/dev/null || exit 1
+          done
+          wait
+
+        }
+
+        function main() {
+          deploy_services
+        }
+
+        main "$@"
+{{- end }}

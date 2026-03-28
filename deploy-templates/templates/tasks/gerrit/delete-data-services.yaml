@@ -1,0 +1,126 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: delete-data-services
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to delete data services.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to delete data services.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: is_cleanup
+      description: true or false.
+      type: string
+      default: "true"
+  steps:
+    - name: delete-data-services
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: IS_CLEANUP
+          value: $(params.is_cleanup)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        IS_CLEANUP="${IS_CLEANUP:-true}"
+        DATA_COMPONENTS=("bp-webservice-gateway" "registry-model" "registry-rest-api"
+          "registry-soap-api")
+
+        if [[ "${IS_CLEANUP}" == false ]]; then
+          mapfile -t DATA_COMPONENTS < <(printf "%s\n" "${DATA_COMPONENTS[@]}" | grep -v -x "bp-webservice-gateway")
+        fi
+
+        KAFKA_BROKER_POD_NAME="kafka-cluster-kafka-0"
+        KAFKA_BOOTSTRAP_SERVER_NAME="kafka-cluster-kafka-bootstrap:9092"
+        declare INBOUND_AND_OUTBOUND_KAFKA_TOPICS=""
+        readonly DATA_COMPONENTS KAFKA_BROKER_POD_NAME KAFKA_BOOTSTRAP_SERVER_NAME
+
+        function uninstall_data_components_helm_releases() {
+          for data_component in "${DATA_COMPONENTS[@]}"; do
+            if helm list | grep -q "${data_component}"; then
+              echo "[INFO] Uninstalling helm release - ${data_component}"
+              helm uninstall "${data_component}" || true
+            else
+              echo "[INFO] There is no helm release - ${data_component}"
+            fi
+          done
+        }
+
+        function get_inbound_and_outbound_kafka_topics() {
+          local all_kafka_topics_array all_kafka_topics_tmp
+
+          all_kafka_topics_tmp=$(kubectl exec "${KAFKA_BROKER_POD_NAME}" -c kafka -- bin/kafka-topics.sh \
+            --list --bootstrap-server "${KAFKA_BOOTSTRAP_SERVER_NAME}"
+          )
+          all_kafka_topics_tmp=$(echo "${all_kafka_topics_tmp}" | tr -d ' ')
+
+          while IFS=$'\n' read -r kafka_topic_name; do
+            all_kafka_topics_array+=("${kafka_topic_name}")
+          done <<< "${all_kafka_topics_tmp}"
+
+          for kafka_topic_name in "${all_kafka_topics_array[@]}"; do
+            if [[ "${kafka_topic_name}" == *"inbound"* || "${kafka_topic_name}" == *"outbound"* ]]; then
+              INBOUND_AND_OUTBOUND_KAFKA_TOPICS+="${kafka_topic_name},"
+            fi
+          done
+          INBOUND_AND_OUTBOUND_KAFKA_TOPICS="${INBOUND_AND_OUTBOUND_KAFKA_TOPICS%?}"
+        }
+
+        function delete_kafka_topics() {
+          local attempt max_attempts
+          attempt=0
+          max_attempts=12
+          while [[ "${attempt}" -lt "${max_attempts}" ]]; do
+            if [[ "${INBOUND_AND_OUTBOUND_KAFKA_TOPICS}" != "" ]]; then
+              if echo "[INFO] Removing kafka topics." \
+                | kubectl exec "${KAFKA_BROKER_POD_NAME}" -c kafka -- bin/kafka-topics.sh \
+                  --bootstrap-server "${KAFKA_BOOTSTRAP_SERVER_NAME}" --delete --topic "${INBOUND_AND_OUTBOUND_KAFKA_TOPICS}"; then
+                echo "[INFO] Kafka topics were successfully removed."
+                break
+              else
+                echo "[INFO] Removing of kafka topics failed. Retrying (attempt ${attempt}/12)"
+              fi
+            else
+              echo "[INFO] Kafka topics were successfully removed."
+              break
+            fi
+            attempt=$(( attempt+1 ))
+          done
+
+          if [[ "${attempt}" -eq "${max_attempts}" ]]; then
+            echo "[ERROR] Attempts limit is reached and kafka topics were not removed yet!" >&2
+            exit 1
+          fi
+        }
+
+        function delete_data_services() {
+          uninstall_data_components_helm_releases
+          get_inbound_and_outbound_kafka_topics
+          delete_kafka_topics
+        }
+
+        function main() {
+          delete_data_services
+        }
+
+        main "$@"
+{{- end }}

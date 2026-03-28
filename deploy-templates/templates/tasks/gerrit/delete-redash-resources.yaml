@@ -1,0 +1,309 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: delete-redash-resources
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to delete Redash resources.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to delete Redash resources.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: delete-redash-resources
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        CLEANUP_REDASH_USERS_SQL="cleanup_redash_users.sql"
+        ANALYTICAL_POD_NAME=$(
+          kubectl get pod \
+          -l postgres-operator.crunchydata.com/patroni=analytical-ha \
+          -o jsonpath='{.items[*].metadata.name}'
+        )
+        declare REDASH_RESPONSE REDASH_RESPONSE_BODY REDASH_RESPONSE_CODE \
+          REDASH_VIEWER_URL_SERVICE_API_PATH
+        readonly CLEANUP_REDASH_USERS_SQL ANALYTICAL_POD_NAME
+
+        function create_cleanup_redash_users_sql_script() {
+          cat <<EOF > "${CLEANUP_REDASH_USERS_SQL}"
+        DELETE
+        FROM access_permissions
+        WHERE grantee_id > 1
+          OR grantor_id > 1;
+
+        DELETE
+        FROM favorites
+        WHERE user_id > 1;
+
+        DELETE
+        FROM query_snippets
+        WHERE user_id > 1;
+
+        DELETE
+        FROM widgets
+        WHERE dashboard_id in
+            (SELECT d.id
+             FROM dashboards d
+             WHERE d.user_id > 1);
+
+        DELETE
+        FROM dashboards WHERE user_id > 1;
+
+        DELETE
+        FROM alert_subscriptions
+        WHERE user_id > 1
+          OR destination_id in
+            (SELECT d.id
+             FROM notification_destinations d
+             WHERE d.user_id > 1)
+          OR alert_id in
+            (SELECT a.id
+             FROM alerts a
+             WHERE a.user_id > 1);
+
+        DELETE
+        FROM notification_destinations
+        WHERE user_id > 1;
+
+        DELETE
+        FROM api_keys
+        WHERE created_by_id > 1;
+
+        DELETE
+        FROM changes
+        WHERE user_id > 1;
+
+        DELETE
+        FROM events
+        WHERE user_id > 1;
+
+        DELETE
+        FROM alerts
+        WHERE user_id > 1
+          OR query_id in
+            (SELECT q.id
+             FROM queries q
+             WHERE q.user_id > 1
+               OR q.last_modified_by_id > 1);
+
+        DELETE
+        FROM visualizations
+        WHERE query_id in
+            (SELECT q.id
+             FROM queries q
+             WHERE q.user_id > 1
+               OR q.last_modified_by_id > 1);
+
+        DELETE
+        FROM queries
+        WHERE user_id > 1
+          OR last_modified_by_id > 1;
+
+        delete
+        from users
+        where id >1;
+        EOF
+          kubectl cp "${CLEANUP_REDASH_USERS_SQL}" --container database \
+            "${ANALYTICAL_POD_NAME}":/tmp/
+        }
+
+        function get_data_from_redash_viewer() {
+          REDASH_RESPONSE=$(
+            curl --write-out "\n%{http_code}" \
+              --header "Authorization: Key ${redash_viewer_api_key}" \
+              --header "Content-Type: application/json" \
+              --silent --request GET \
+              "${REDASH_VIEWER_URL_SERVICE_API_PATH}"
+          )
+          REDASH_RESPONSE_BODY=$(
+            echo "${REDASH_RESPONSE}" \
+            | head -n-1
+          )
+          REDASH_RESPONSE_CODE=$(
+            echo "${REDASH_RESPONSE}" \
+            | tail -n1
+          )
+          if [[ ${REDASH_RESPONSE_CODE} -eq 200 ]]; then
+            echo "[INFO] Successfully obtained data from the Redash viewer ${REDASH_VIEWER_URL_SERVICE_API_PATH}"
+          else
+            echo "[ERROR] Something went wrong while obtaining data from the Redash viewer ${REDASH_VIEWER_URL_SERVICE_API_PATH}" >&2
+            exit 1
+          fi
+        }
+
+        function delete_dashboards_from_redash_viewer() {
+          local redash_viewer_url_dashboards_api_path redash_viewer_dashboards_ids
+          redash_viewer_url_dashboards_api_path="http://redash-viewer-${lang}/reports/${lang}/api/dashboards"
+          REDASH_VIEWER_URL_SERVICE_API_PATH="${redash_viewer_url_dashboards_api_path}"
+          get_data_from_redash_viewer redash_viewer_api_key
+          mapfile -t ids < <(echo "${REDASH_RESPONSE_BODY}" | jq -r '.results[].id')
+          redash_viewer_dashboards_ids+=("${ids[@]}")
+          if [[ ${#redash_viewer_dashboards_ids[@]} -eq 0 ]]; then
+            echo "[INFO] Dashboards are absent in the Redash viewer ${lang}"
+          else
+            while [[ ${#redash_viewer_dashboards_ids[@]} -gt 0 ]]; do
+              echo "[INFO] Deleting dashboards from the Redash viewer ${lang}..."
+              for dashboard_id in "${redash_viewer_dashboards_ids[@]}"; do
+                REDASH_RESPONSE_CODE=$(
+                  curl --write-out "%{http_code}" \
+                  --output /dev/null \
+                  --header "Authorization: Key ${redash_viewer_api_key}" \
+                  --header "Content-Type: application/json" \
+                  --silent --request DELETE \
+                  "${redash_viewer_url_dashboards_api_path}/${dashboard_id}"
+                )
+                if [[ ${REDASH_RESPONSE_CODE} -eq 200 || ${REDASH_RESPONSE_CODE} -eq 204 ]]; then
+                  echo "[INFO] Dashboard with id - ${dashboard_id} has been successfully deleted from the Redash viewer ${lang}"
+                else
+                  echo "[ERROR] Something went wrong while deleting dashboard with id - ${dashboard_id} from the Redash viewer ${lang}!" >&2
+                  exit 1
+                fi
+              done
+              get_data_from_redash_viewer redash_viewer_url_dashboards_api_path redash_viewer_api_key
+              redash_viewer_dashboards_ids=()
+              mapfile -t ids < <(echo "${REDASH_RESPONSE_BODY}" | jq -r '.results[].id')
+              redash_viewer_dashboards_ids+=("${ids[@]}")
+            done
+            echo "[INFO] Dashboards have been successfully deleted from the Redash viewer ${lang}"
+          fi
+        }
+
+        function delete_data_sources_from_redash_viewer() {
+          local redash_viewer_url_data_sources_api_path redash_viewer_data_sources_ids
+          redash_viewer_url_data_sources_api_path="http://redash-viewer-${lang}/reports/${lang}/api/data_sources"
+          REDASH_VIEWER_URL_SERVICE_API_PATH="${redash_viewer_url_data_sources_api_path}"
+          get_data_from_redash_viewer redash_viewer_api_key
+          mapfile -t ids < <(
+            echo "${REDASH_RESPONSE_BODY}" \
+            | jq -r '.[] | select(.name | test("audit|admin|default") | not) | .id'
+          )
+          redash_viewer_data_sources_ids+=("${ids[@]}")
+          if [[ ${#redash_viewer_data_sources_ids[@]} -eq 0 ]]; then
+            echo "[INFO] Data sources are absent in the Redash viewer ${lang}"
+          else
+            while [[ ${#redash_viewer_data_sources_ids[@]} -gt 0 ]]; do
+              echo "[INFO] Deleting data source from the Redash viewer ${lang}..."
+              for data_source_id in "${redash_viewer_data_sources_ids[@]}"; do
+                REDASH_RESPONSE_CODE=$(
+                  curl --write-out "%{http_code}" \
+                  --output /dev/null \
+                  --header "Authorization: Key ${redash_viewer_api_key}" \
+                  --header "Content-Type: application/json" \
+                  --silent --request DELETE \
+                  "${redash_viewer_url_data_sources_api_path}/${data_source_id}"
+                )
+                if [[ ${REDASH_RESPONSE_CODE} -eq 200 || ${REDASH_RESPONSE_CODE} -eq 204 ]]; then
+                  echo "[INFO] Data source with id - ${data_source_id} has been successfully deleted from the Redash viewer ${lang}"
+                else
+                  echo "[ERROR] Something went wrong while deleting data source with id - ${data_source_id} from the Redash viewer ${lang}!" >&2
+                  exit 1
+                fi
+              done
+              get_data_from_redash_viewer redash_viewer_api_key
+              redash_viewer_data_sources_ids=()
+              mapfile -t ids < <(
+                echo "${REDASH_RESPONSE_BODY}" \
+                | jq -r '.[] | select(.name | test("audit|admin|default") | not) | .id'
+              )
+              redash_viewer_data_sources_ids+=("${ids[@]}")
+            done
+            echo "[INFO] Data sources have been successfully deleted from the Redash viewer ${lang}"
+          fi
+        }
+
+        function delete_groups_from_redash_viewer() {
+          local redash_viewer_url_groups_api_path redash_viewer_groups_ids
+          redash_viewer_url_groups_api_path="http://redash-viewer-${lang}/reports/${lang}/api/groups"
+          REDASH_VIEWER_URL_SERVICE_API_PATH="${redash_viewer_url_groups_api_path}"
+          get_data_from_redash_viewer redash_viewer_api_key
+          mapfile -t ids < <(
+            echo "${REDASH_RESPONSE_BODY}" \
+            | jq -r '.[] | select(.name | test("audit|admin|default") | not) | .id'
+          )
+          redash_viewer_groups_ids+=("${ids[@]}")
+          if [[ ${#redash_viewer_groups_ids[@]} -eq 0 ]]; then
+            echo "[INFO] Groups are absent in the Redash viewer ${lang}"
+          else
+            while [[ ${#redash_viewer_groups_ids[@]} -gt 0 ]]; do
+              echo "[INFO] Deleting group from the Redash viewer ${lang}..."
+              for group_id in "${redash_viewer_groups_ids[@]}"; do
+                REDASH_RESPONSE_CODE=$(
+                  curl --write-out "%{http_code}" \
+                  --output /dev/null \
+                  --header "Authorization: Key ${redash_viewer_api_key}" \
+                  --header "Content-Type: application/json" \
+                  --silent --request DELETE \
+                  "${redash_viewer_url_groups_api_path}/${group_id}"
+                )
+                if [[ ${REDASH_RESPONSE_CODE} -eq 200 || ${REDASH_RESPONSE_CODE} -eq 204 ]]; then
+                  echo "[INFO] Group with id - ${group_id} has been successfully deleted from the Redash viewer ${lang}"
+                else
+                  echo "[ERROR] Something went wrong while deleting group with id - ${group_id} from the Redash viewer ${lang}!" >&2
+                  exit 1
+                fi
+              done
+              get_data_from_redash_viewer redash_viewer_api_key
+              redash_viewer_groups_ids=()
+              mapfile -t ids < <(
+                echo "${REDASH_RESPONSE_BODY}" \
+                | jq -r '.[] | select(.name | test("audit|admin|default") | not) | .id'
+              )
+              redash_viewer_groups_ids+=("${ids[@]}")
+            done
+            echo "[INFO] Groups have been successfully deleted from the Redash viewer ${lang}"
+          fi
+        }
+
+        function delete_redash_resources() {
+          local redash_viewer_secret redash_viewer_password redash_viewer_database_name \
+            redash_api_keys_secret_name lang redash_viewer_api_key
+          redash_api_keys_secret_name="redash-api-keys"
+          echo "[INFO] Deleting Redash resources..."
+          create_cleanup_redash_users_sql_script
+          for lang in $(helm get values registry-configuration | yq '.global.supportedLanguages[]'); do
+            redash_viewer_secret="redash-viewer-secret-${lang}"
+            redash_viewer_database_name="redash_viewer_${lang}"
+            redash_viewer_username="redash_viewer_role_${lang}"
+            redash_viewer_password=$(
+              kubectl get secret "${redash_viewer_secret}" \
+                --template '{{ "{{" }} .data.postgresqlPassword | base64decode {{ "}}" }}'
+            )
+            redash_viewer_api_key=$(
+              kubectl get secret "${redash_api_keys_secret_name}" \
+                --template='{{ "{{" }} index .data "'"viewer-api-key-${lang}"'" | base64decode {{ "}}" }}'
+            )
+            kubectl exec "${ANALYTICAL_POD_NAME}" -c database -- bash -c \
+              "export PGPASSWORD=${redash_viewer_password}; psql ${redash_viewer_database_name} -U ${redash_viewer_username} -hlocalhost -f /tmp/${CLEANUP_REDASH_USERS_SQL}"
+            delete_dashboards_from_redash_viewer lang redash_viewer_api_key
+            delete_data_sources_from_redash_viewer lang redash_viewer_api_key
+            delete_groups_from_redash_viewer lang redash_viewer_api_key
+          done
+        }
+
+        function main() {
+          delete_redash_resources
+        }
+
+        main "$@"
+{{- end }}

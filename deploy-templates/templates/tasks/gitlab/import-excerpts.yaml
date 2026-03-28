@@ -1,0 +1,257 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: import-excerpts
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to import excerpts.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to import excerpts.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  {{- if or .Values.postgres.ssl.enabled (and .Values.s3.tls .Values.s3.caSecret.name) }}
+  volumes:
+    {{- if .Values.postgres.ssl.enabled }}
+    - name: db-ssl
+      secret:
+        secretName: "{{ .Values.postgres.integrationSecretName }}"
+    {{- end }}
+    {{- if and .Values.s3.tls .Values.s3.caSecret.name }}
+    - name: s3-ca
+      secret:
+        secretName: {{ .Values.s3.caSecret.name | quote }}
+    {{- end }}
+  {{- end }}
+  steps:
+    - name: import-excerpts
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: DB_PARAMS
+          value: "{{ .Values.postgres.jdbcParams }}"
+        {{- if and .Values.s3.tls .Values.s3.caSecret.name }}
+        - name: S3_CA_CERT_PATH
+          value: {{ include "s3.caCertPath" . | quote }}
+        {{- end }}
+      {{- if or .Values.postgres.ssl.enabled (and .Values.s3.tls .Values.s3.caSecret.name) }}
+      volumeMounts:
+        {{- if .Values.postgres.ssl.enabled }}
+        - name: db-ssl
+          mountPath: "{{ .Values.postgres.ssl.mountPath }}"
+          readOnly: true
+        {{- end }}
+        {{- if and .Values.s3.tls .Values.s3.caSecret.name }}
+        - name: s3-ca
+          mountPath: {{ .Values.s3.caSecret.mountPath | quote }}
+          readOnly: true
+        {{- end }}
+      {{- end }}
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        STAGE_FOLDER_NAME="excerpts"
+        STAGE_NAME="import-excerpts"
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        CLI_OPT="--file=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        REDASH_PUBLISHER_JAR="/utilities/report-publisher/report-publisher.jar"
+        REGISTRY_REGULATION_DIR="$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+
+        declare STAGE_FOLDER_NAME STAGE_NAME CLI_OPT STAGE_STATE_CHANGED DATABASE_APPS_SECRET_NAME \
+          DATABASE_HOST DATABASE_NAME DATABASE_PORT DATABASE_USERNAME DATABASE_PASSWORD
+        readonly REDASH_PUBLISHER_JAR REGISTRY_REGULATION_REPOSITORY_NAME REGISTRY_REGULATION_DIR
+
+        function clone_registry_regulations_repository() {
+          local gitserver_name gitserver_user gitlab_host gitlab_token_secret_name \
+            gitlab_token registry_regulations_url_path
+          gitserver_name=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
+            -o jsonpath='{.spec.gitServer}'
+          )
+          gitserver_user=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitUser}')
+          gitlab_host=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitHost}')
+          gitlab_token_secret_name="ci-gitlab"
+          gitlab_token=$(kubectl get secret "${gitlab_token_secret_name}" \
+            --template='{{ "{{" }} .data.token | base64decode {{ "}}" }}'
+          )
+          registry_regulations_url_path=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
+            -o jsonpath='{.spec.gitUrlPath}'
+          )
+
+          # Clone the repository
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          git clone "https://${gitserver_user}:${gitlab_token}@${gitlab_host}${registry_regulations_url_path}.git"
+        }
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${stage_name}" "${cli_opt}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+             java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${stage_name}" "${cli_opt}"
+          )
+          echo "[INFO] New state of ${stage_name} stage was successfully saved."
+        }
+
+        function init_default_values() {
+          DATABASE_APPS_SECRET_NAME="{{ .Values.postgres.appSecretName }}"
+          DATABASE_CONN_SECRET_NAME="{{ .Values.postgres.integrationSecretName }}"
+          DATABASE_HOST=$(
+            kubectl get secret "${DATABASE_CONN_SECRET_NAME}" \
+              --template='{{ "{{" }} .data.address | base64decode {{ "}}" }}'
+          )
+          DATABASE_NAME='{{ include "tekton-resources.excerptDatabaseMame" . }}'
+          DATABASE_PORT=$(
+            kubectl get secret "${DATABASE_CONN_SECRET_NAME}" \
+              --template='{{ "{{" }} .data.port | base64decode {{ "}}" }}'
+          )
+          DATABASE_USERNAME=$(
+            kubectl get secret "${DATABASE_APPS_SECRET_NAME}" \
+              --template='{{ "{{" }} .data.excerptExporterName | base64decode {{ "}}" }}'
+          )
+          DATABASE_PASSWORD=$(
+            kubectl get secret "${DATABASE_APPS_SECRET_NAME}" \
+              --template='{{ "{{" }} .data.excerptExporterPass | base64decode {{ "}}" }}'
+          )
+        }
+
+        function setup_s3_tls() {
+          if [ -n "${S3_CA_CERT_PATH:-}" ] && [ -f "${S3_CA_CERT_PATH}" ]; then
+            keytool -import -noprompt -alias minio-ca \
+              -file "${S3_CA_CERT_PATH}" \
+              -keystore /tmp/s3-truststore.jks \
+              -storepass changeit
+            export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djavax.net.ssl.trustStore=/tmp/s3-truststore.jks -Djavax.net.ssl.trustStorePassword=changeit"
+          fi
+        }
+
+        function exec_excerpt_publisher() {
+          local command
+          command="java -jar"
+
+          for key in "${!excerpt_publisher_cmd_params[@]}"; do
+            command+=" -D${key}=${excerpt_publisher_cmd_params[${key}]}"
+          done
+
+          command+=" ${REDASH_PUBLISHER_JAR} --$1"
+
+          eval "${command}"
+        }
+
+        function publish_excerpts() {
+          declare -A excerpt_publisher_cmd_params
+          local analytics_admin_role_pass \
+            audit_role_pass s3_bucket s3_http_endpoint s3_access_key s3_secret_key
+
+          analytics_admin_role_pass=$(
+            kubectl get secret ${DATABASE_APPS_SECRET_NAME} \
+              --template='{{ "{{" }} .data.anAdmPass | base64decode {{ "}}" }}'
+          )
+          audit_role_pass=$(
+            kubectl get secret ${DATABASE_APPS_SECRET_NAME} \
+              --template='{{ "{{" }} .data.anRolePass | base64decode {{ "}}" }}'
+          )
+          if kubectl get configmap excerpt-templates >/dev/null 2>&1; then
+            s3_bucket=$(
+              kubectl get configmap excerpt-templates \
+                --template='{{ "{{" }} .data.BUCKET_NAME {{ "}}" }}'
+            )
+            s3_http_endpoint=$(
+              kubectl get configmap excerpt-templates \
+                --template='{{ "{{" }} .data.BUCKET_HOST {{ "}}" }}'
+            )
+          else
+            s3_bucket="{{ include "s3.bucketName" . }}"
+            s3_http_endpoint="{{ include "s3.endpoint" . }}"
+          fi
+          s3_access_key=$(
+            kubectl get secret excerpt-templates \
+                --template='{{ "{{" }} .data.AWS_ACCESS_KEY_ID | base64decode {{ "}}" }}'
+          )
+          s3_secret_key=$(
+            kubectl get secret excerpt-templates \
+                --template='{{ "{{" }} .data.AWS_SECRET_ACCESS_KEY | base64decode {{ "}}" }}'
+          )
+          excerpt_publisher_cmd_params=(
+            ["POSTGRES_USER"]="${DATABASE_USERNAME}"
+            ["POSTGRES_PASSWORD"]="${DATABASE_PASSWORD}"
+            ["DB_NAME"]="${DATABASE_NAME}"
+            ["DB_URL"]="${DATABASE_HOST}"
+            ["DB_PORT"]="${DATABASE_PORT}"
+            ["PWD_ADMIN"]="${analytics_admin_role_pass}"
+            ["PWD_AUDITOR"]="${audit_role_pass}"
+            ["CEPH_BUCKET"]="${s3_bucket}"
+            ["CEPH_HTTP_ENDPOINT"]="${s3_http_endpoint}"
+            ["CEPH_ACCESS_KEY"]="${s3_access_key}"
+            ["CEPH_SECRET_KEY"]="${s3_secret_key}"
+          )
+          echo "[INFO] Importing excerpts..."
+          exec_excerpt_publisher $1 excerpt_publisher_cmd_params
+          echo "[INFO] Excerpts have been successfully created."
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_DIR}"
+        }
+
+        trap clean_files EXIT
+
+        function import_excerpts() {
+          setup_s3_tls
+          clone_registry_regulations_repository
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+          folder_names_parts=("" "-docx" "-csv")
+            for part in "${folder_names_parts[@]}"
+            do
+              echo "[INFO] Looking for the latest changes in ${STAGE_FOLDER_NAME}${part} directory..."
+              stage_name="${STAGE_NAME}${part}"
+              cli_opt="${CLI_OPT}/${STAGE_FOLDER_NAME}${part}"
+              if [[ "$(is_stage_state_changed stage_name cli_opt)" == "true" ]]; then
+                init_default_values
+                echo "[INFO] Processing folder \"${STAGE_FOLDER_NAME}${part}\"..."
+                publish_excerpts "${STAGE_FOLDER_NAME}${part}"
+                save_stage_state
+              elif [[ "$(is_stage_state_changed stage_name cli_opt)" == "false" ]]; then
+                echo "[INFO] Skipping ${STAGE_NAME} stage due to no changes"
+              else
+                echo "[ERROR] Filed to retrieve ${STAGE_NAME} stage status" >&2
+                exit 1
+              fi
+            done
+            popd >/dev/null || exit 1
+        }
+
+        function main() {
+          import_excerpts
+        }
+
+        main "$@"
+{{- end }}

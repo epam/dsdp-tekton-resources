@@ -1,0 +1,135 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+{{- if eq .Values.global.deploymentMode "development" }}
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: cleanup
+spec:
+  description: >-
+    The following pipeline can be used to cleanup of the data services and their related resources.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to cleanup of the data services and their related resources.
+  params:
+    - description: info or debug.
+      name: log_level
+      type: string
+      default: "info"
+    - name: delete_registry_regulations_gerrit_repository
+      description: false or true.
+      type: string
+      default: "false"
+  tasks:
+    - name: cleanup-pipeline-runs
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+      taskRef:
+        kind: Task
+        name: cleanup-pipeline-runs
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-pipeline-locks
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-pipeline-locks
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-version-candidates-databases
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-version-candidates-databases
+      workspaces:
+        - name: source
+          workspace: source
+    - name: delete-data-services
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: is_cleanup
+          value: "true"
+      taskRef:
+        kind: Task
+        name: delete-data-services
+      workspaces:
+        - name: source
+          workspace: source
+    - name: rollback-data-services-repositories-commits
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: rollback-data-services-repositories-commits
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-registry-regulation-management-volume
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-registry-regulation-management-volume
+      workspaces:
+        - name: source
+          workspace: source
+    - name: recreate-history-excerptor
+      runAfter:
+        - cleanup-pipeline-runs
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: recreate-history-excerptor
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-nexus
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-nexus
+      workspaces:
+        - name: source
+          workspace: source
+    - name: recreate-registry-regulations
+      runAfter:
+        - cleanup-pipeline-runs
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: delete_registry_regulations_gerrit_repository
+          value: $(params.delete_registry_regulations_gerrit_repository)
+      taskRef:
+        kind: Task
+        name: recreate-registry-regulations
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-ceph-buckets
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-ceph-buckets
+      workspaces:
+        - name: source
+          workspace: source
+{{- end }}
+{{- end }}

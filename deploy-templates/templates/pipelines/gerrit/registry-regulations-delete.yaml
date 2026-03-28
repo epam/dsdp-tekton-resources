@@ -1,0 +1,76 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: registry-regulations-delete
+spec:
+  description: >-
+    The following pipeline can be used to delete data of the registry-regulations.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+      default: "registry-regulations"
+  tasks:
+    - name: init-redash-api-keys
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: init-redash-api-keys
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-postgres-database
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-postgres-database
+      workspaces:
+        - name: source
+          workspace: source
+    - name: delete-redash-resources
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - init-redash-api-keys
+      taskRef:
+        kind: Task
+        name: delete-redash-resources
+      workspaces:
+        - name: source
+          workspace: source
+    - name: delete-redis-keys
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: delete-redis-keys
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-registry-configmaps
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: gerrit_project
+          value: $(params.gerrit_project)
+      taskRef:
+        kind: Task
+        name: cleanup-registry-configmaps
+      workspaces:
+        - name: source
+          workspace: source
+  workspaces:
+    - description: >-
+        The workspaces which can be used to delete data of the registry-regulations.
+      name: source
+{{- end }}

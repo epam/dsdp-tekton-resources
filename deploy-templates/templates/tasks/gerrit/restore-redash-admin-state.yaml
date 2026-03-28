@@ -1,0 +1,181 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  labels:
+    app: tekton
+    collect.logs: plain-text
+  name: restore-redash-admin-state
+spec:
+  description: The following task can be used for restoring redash-admin instance state.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used for restoring redash-admin instance state.
+  params:
+    - default: info
+      description: info or debug.
+      name: log_level
+      type: string
+  steps:
+    - env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      image: '{{ "{{" }}  template "pipeline.agent.java" . {{ "}}" }}'
+      name: restore-redash-admin-state
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REDASH_PUBLISHER_JAR="/utilities/report-publisher/report-publisher.jar"
+        STAGE_NAME="restore-redash-admin-state"
+        STAGE_FOLDER_NAME="reports"
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+
+        declare CLI_OPT STAGE_STATE_CHANGED
+        readonly NAMESPACE REGISTRY_REGULATIONS_CLI_JAR REDASH_PUBLISHER_JAR STAGE_NAME \
+         STAGE_FOLDER_NAME REGISTRY_REGULATION_REPOSITORY_NAME
+
+        # This function is used to clone registry-regulations repo from registry Gerrit.
+        function clone_registry_regulations_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }}  "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        # This function is used to check if stage status changed since previous run.
+        function is_stage_state_changed() {
+          CLI_OPT="--file=$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/${STAGE_FOLDER_NAME}"
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]')
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        # This function is used to save stage status in registry-regulation-state secret.
+        function save_stage_state() {
+          CLI_OPT="--file=$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/${STAGE_FOLDER_NAME}"
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        # This function is used to restore redash-admin instance state using API calls and registry-regulations-cli.
+        function restore_redash_admin() {
+          local registry_db_name analytical_cluster_secret_name analytical_pg_user \
+            analytical_pg_password redash_admin_url db_host db_port \
+            roles_secret_name audit_role_pass response analytics_admin_role_pass \
+            redash_admin_api_key
+
+          roles_secret_name="citus-roles-secrets"
+          redash_admin_url="http://redash-admin/reports"
+          registry_db_name="registry"
+          analytical_cluster_secret_name="analytical-pguser-postgres"
+          analytical_pg_user=$(
+            kubectl get secret "${analytical_cluster_secret_name}" \
+              --template='{{ "{{" }}  .data.user | base64decode {{ "}}" }}'
+          )
+          analytical_pg_password=$(
+            kubectl get secret "${analytical_cluster_secret_name}" \
+              --template='{{ "{{" }}  .data.password | base64decode {{ "}}" }}'
+          )
+          db_host="analytical-primary"
+          db_port="5432"
+          analytics_admin_role_pass=$(
+            kubectl get secret ${roles_secret_name} \
+              --template='{{ "{{" }}  .data.anAdmPass | base64decode {{ "}}" }}'
+          )
+          audit_role_pass=$(
+            kubectl get secret ${roles_secret_name} \
+              --template='{{ "{{" }}  .data.anRolePass | base64decode {{ "}}" }}'
+          )
+          redash_admin_api_key=$(
+            kubectl get secret redash-api-keys \
+              --template='{{ "{{" }}  index .data "admin-api-key" | base64decode {{ "}}" }}'
+          )
+
+          response=$(curl \
+            --retry 5 \
+            --request GET \
+            --header "Authorization: ${redash_admin_api_key}" \
+            --header "Content-Type: application/json" \
+            --silent "${redash_admin_url}/api/query_snippets")
+          echo "[INFO] redash-admin response: ${response}"
+
+          if [[ ${response} == "[]" ]]; then
+            echo "[INFO] Redash-admin is empty. Start restoring..."
+            java -jar \
+              -Dredash.default-instance.url="${redash_admin_url}" \
+              -Dredash.default-instance.api-key="${redash_admin_api_key}" \
+              -DPOSTGRES_PASSWORD="${analytical_pg_password}" \
+              -DPOSTGRES_USER="${analytical_pg_user}" \
+              -DDB_NAME="${registry_db_name}" \
+              -DDB_URL="${db_host}" \
+              -DDB_PORT="${db_port}" \
+              -DPWD_ADMIN="${analytics_admin_role_pass}" \
+              -DPWD_AUDITOR="${audit_role_pass}" \
+              "${REDASH_PUBLISHER_JAR}" \
+              --reports
+            echo "[INFO] redash-admin instance has been successfully restored!"
+          else
+            echo "[INFO] redash-admin instance is not empty. Skipping restoring."
+          fi
+        }
+
+        # This function is used to remove registry-regulations folder from agent.
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        trap clean_files EXIT
+
+        function restore_redash_admin_state() {
+          clone_registry_regulations_repository
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+
+          echo "[INFO] Looking for latest changes in ${STAGE_FOLDER_NAME} directory..."
+          if [[ "$(is_stage_state_changed)" == "true" ]]; then
+            restore_redash_admin
+            save_stage_state
+          elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+            echo "[INFO] Skipping ${STAGE_NAME} stage due to no changes"
+          else
+            echo "[ERROR] Filed to retrieve ${STAGE_NAME} stage status" >&2
+            exit 1
+          fi
+
+          popd >/dev/null || exit 1
+        }
+
+        # This main function.
+        function main() {
+          restore_redash_admin_state
+        }
+
+        main "$@"
+{{- end }}

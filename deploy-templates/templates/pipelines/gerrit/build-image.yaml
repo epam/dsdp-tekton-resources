@@ -1,0 +1,40 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+{{- range $dataService := .Values.dataServices }}
+---
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: {{ $dataService }}-build-image
+spec:
+  description: >-
+    The following pipeline can be used to build docker image from
+    dockerfile for data-services.
+  params:
+    - default: info
+      description: info or debug.
+      name: log_level
+      type: string
+    - default: {{ $dataService }}
+      description: name of data service.
+      name: component_name
+      type: string
+  tasks:
+    - name: build-image
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: component_name
+          value: $(params.component_name)
+      taskRef:
+        kind: Task
+        name: build-image
+      workspaces:
+        - name: source
+          workspace: source
+  workspaces:
+    - description: >-
+        The workspaces which can be used to work with files while build
+        image for data services.
+      name: source
+{{- end }}
+{{- end }}

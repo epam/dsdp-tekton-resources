@@ -1,0 +1,25 @@
+{{- if .Values.dashboard.enabled }}
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: tekton-dashboard-oidc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tekton-dashboard.labels" . | nindent 4 }}
+config:
+  issuers_allowed: [ '{{ include "keycloak.url" . }}/auth/realms/{{ include "keycloak.realm" . }}' ]
+  client_secret: mock
+  client_id: tekton-dashboard
+  realm: {{ template "keycloak.realm" . }}
+  discovery: '{{ include "keycloak.url" . }}/auth/realms/{{ template "keycloak.realm" . }}/.well-known/openid-configuration'
+  realm_roles_required: [ 'cp-registry-admin' ]
+  unauth_action: redirect
+  token_endpoint_auth_method: client_secret_post
+  introspection_endpoint: '{{ include "keycloak.url" . }}/auth/realms/{{ template "keycloak.realm" . }}/protocol/openid-connect/token/introspect'
+  logout_path: /logout
+  redirect_uri_path: /{{ .Values.dashboard.authPath }}
+plugin: oidc
+protocols:
+  - http
+  - https
+{{- end }}

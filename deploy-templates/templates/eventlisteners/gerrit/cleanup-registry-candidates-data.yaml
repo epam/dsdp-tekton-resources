@@ -1,0 +1,12 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: cleanup-version-candidates-data
+spec:
+  serviceAccountName: pipeline
+  triggers:
+    - name: cleanup-version-candidates-data
+      template:
+        ref: cleanup-version-candidates-data
+{{- end }}

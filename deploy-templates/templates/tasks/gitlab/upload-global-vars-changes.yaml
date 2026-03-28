@@ -1,0 +1,149 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: upload-global-vars-changes
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to update registry global vars.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to update registry global vars.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: pipeline_run_name
+      type: string
+  steps:
+    - name: upload-global-vars-changes
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: PIPELINE_RUN_NAME
+          value: $(params.pipeline_run_name)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        STAGE_FOLDER_NAME="global-vars"
+        STAGE_NAME="upload-global-vars-changes"
+        CAMUNDA_GLOBAL_VARS_FILE="camunda-global-system-vars.yml"
+        GLOBAL_VARS_FILE_PATH="${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}/${CAMUNDA_GLOBAL_VARS_FILE}"
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        CLI_OPT="--file=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}"
+
+        declare STAGE_STATE_CHANGED
+        readonly NAMESPACE REGISTRY_REGULATION_REPOSITORY_NAME STAGE_FOLDER_NAME \
+          STAGE_NAME REGISTRY_REGULATIONS_CLI_JAR GLOBAL_VARS_FILE_PATH GLOBAL_VARS_FILE_PATH \
+          CAMUNDA_GLOBAL_VARS_FILE CLI_OPT
+
+        function is_global_vars_dir_exists() {
+          if [[ -d "${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}" ]]; then
+            echo "[INFO] The directory ${STAGE_FOLDER_NAME} exists - OK"
+            return
+          else
+            echo "[ERROR] The directory ${STAGE_FOLDER_NAME} does not exist" >&2
+            exit 1
+          fi
+        }
+
+        function clone_registry_regulations_repository() {
+          local gitserver_name gitserver_user gitlab_host gitlab_token_secret_name \
+            gitlab_token registry_regulations_url_path
+          gitserver_name=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
+            -o jsonpath='{.spec.gitServer}'
+          )
+          gitserver_user=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitUser}')
+          gitlab_host=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitHost}')
+          gitlab_token_secret_name="ci-gitlab"
+          gitlab_token=$(kubectl get secret "${gitlab_token_secret_name}" \
+            --template='{{ "{{" }} .data.token | base64decode {{ "}}" }}'
+          )
+          registry_regulations_url_path=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
+            -o jsonpath='{.spec.gitUrlPath}'
+          )
+
+          # Clone the repository
+          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+          git clone "https://${gitserver_user}:${gitlab_token}@${gitlab_host}${registry_regulations_url_path}.git"
+        }
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}")
+          echo "[INFO] The new state of the ${STAGE_NAME} stage has been successfully saved"
+        }
+
+        function upload_global_vars() {
+          local camunda_global_vars portals_global_vars
+
+          echo "[INFO] Updating camunda global vars..."
+          camunda_global_vars=$(x=4; awk '{gsub(/^[ \t\r\n]+\$/, "", $0); if ( $0 ) printf "%"'$x'"s%s_%s\\n", "", "const", $0}' ${GLOBAL_VARS_FILE_PATH} | sed "s/\"//g" | sed "s/\'//g" | tr '\n' '\\n')
+          kubectl patch configmap bpms-camunda-global-system-vars --type merge \
+            -p "{\"data\": {\"${CAMUNDA_GLOBAL_VARS_FILE}\":\"camunda:\n  system-variables:\n${camunda_global_vars}\"}}"
+          kubectl patch configmap "workspace-${PIPELINE_RUN_NAME}" --type merge -p "{\"data\": {\"bpmsConfigMapsChanged\":\"true\"}}"
+          echo "[INFO] Camunda global vars have been successfully updated"
+
+          echo "[INFO] Updating registry env variables for portals..."
+          portals_global_vars=$(x=2; awk '{gsub(/^[ \t\r\n]+$/, "", $0); if ( $0 ) printf "%"'$x'"s%s%s\\n", "", $0, ","}' ${GLOBAL_VARS_FILE_PATH} | sed "s/\"//g" | sed "s/\'//g" | tr '\n' '\\n' | sed "s/: /: '/g" | sed "s/,/',/g")
+          kubectl patch configmap registry-environment-js --type merge \
+            -p "{\"data\": {\"registry-environment.js\":\"const REGISTRY_ENVIRONMENT_VARIABLES = {\n${portals_global_vars}};\"}}"
+        }
+
+        function clean_files() {
+          rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        }
+
+        trap clean_files EXIT
+
+        function upload_global_vars_changes() {
+          clone_registry_regulations_repository
+          is_global_vars_dir_exists
+          echo "[INFO] Looking for the latest changes in ${STAGE_FOLDER_NAME} directory..."
+          if [[ "$(is_stage_state_changed)" == "true" ]]; then
+            if [[ -f "${GLOBAL_VARS_FILE_PATH}" ]]; then
+              upload_global_vars
+            fi
+            save_stage_state
+          elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+            echo "[INFO] Skipping ${STAGE_NAME} stage due to no changes"
+          else
+            echo "[ERROR] Failed to retrieve ${STAGE_NAME} stage status" >&2
+            exit 1
+          fi
+        }
+
+        function main() {
+          upload_global_vars_changes
+        }
+
+        main "$@"
+{{- end }}

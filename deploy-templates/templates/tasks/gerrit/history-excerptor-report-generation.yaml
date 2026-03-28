@@ -1,0 +1,280 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  labels:
+    app: tekton
+    collect.logs: plain-text
+  name: history-excerptor-report-generation
+spec:
+  description: The following task can be used for history excerpts generation and uploading to nexus.
+  params:
+    - default: info
+      description: info or debug.
+      name: log_level
+      type: string
+    - name: table_name
+      type: string
+    - name: uuid
+      type: string
+  steps:
+    - env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: NAME_OF_TABLE
+          value: $(params.table_name)
+        - name: ID
+          value: $(params.uuid)
+      image: {{ include "pipeline.agent.java" . }}
+      name: history-excerptor-report-generation
+      resources: {}
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        ARTIFACTS_STORAGE=$(
+          helm get values registry-configuration \
+          | grep 'artifactsStorage: ' \
+          | awk '{print $2}'
+        )
+        FILE_NAME_SUFFIX="$(date +'%Y%m%d-%H%M%S')"
+        EXCERPT_FILE_NAME="excerpt-${FILE_NAME_SUFFIX}.pdf"
+        HISTORY_EXCERPTOR_REPOSITORY_NAME="history-excerptor"
+
+        declare -A parameters_map=(
+          ["namespace"]="${NAMESPACE}"
+          ["deploy"]="true" ["tableName"]="${NAME_OF_TABLE}"
+          ["id"]="${ID}"
+        )
+        declare NEXUS_BASE_URL NEXUS_CI_USER_SECRET NEXUS_CI_USERNAME NEXUS_CI_USER_PASSWORD REPORT_URL
+        readonly NAMESPACE ARTIFACTS_STORAGE FILE_NAME_SUFFIX EXCERPT_FILE_NAME \
+          HISTORY_EXCERPTOR_REPOSITORY_NAME
+
+        # This function is used to initialize registry nexus variables.
+        function init_registry_nexus_vars() {
+          NEXUS_BASE_URL="http://nexus:8081/nexus"
+          NEXUS_CI_USER_SECRET="nexus-ci.user"
+          NEXUS_CI_USERNAME=$(kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+            --template='{{ "{{" }} .data.username | base64decode }}'
+          )
+          NEXUS_CI_USER_PASSWORD=$(kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+            --template='{{ "{{" }} .data.password | base64decode }}'
+          )
+        }
+
+        # This function is used to initialize platform nexus variables.
+        function init_platform_nexus_vars() {
+          NEXUS_BASE_URL="http://nexus.control-plane-nexus.svc:8081/nexus"
+          NEXUS_CI_USER_SECRET="nexus-admin-${NAMESPACE}"
+          NEXUS_CI_USERNAME=$(kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+            --template='{{ "{{" }} .data.username | base64decode }}'
+          )
+          NEXUS_CI_USER_PASSWORD=$(kubectl get secret "${NEXUS_CI_USER_SECRET}" \
+            --template='{{ "{{" }} .data.password | base64decode }}'
+          )
+        }
+
+        # This function is used to clone history-excerptor repo from registry Gerrit.
+        function clone_history_excerptor_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' >./id_rsa &&
+            chmod 400 ./id_rsa
+
+          echo "[INFO] Cloning repository - ${HISTORY_EXCERPTOR_REPOSITORY_NAME}"
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa" \
+            git clone "ssh://${gerrit_username}@${gerrit_host}:${gerrit_ssh_port}/${HISTORY_EXCERPTOR_REPOSITORY_NAME}"
+        }
+
+        # This function is used to initially deploy history-excerptor resources.
+        function create_history_excerptor_resources() {
+          helm upgrade --install history-excerptor history-excerptor/deploy-templates --set namespace="${NAMESPACE}" --wait
+        }
+
+        # This function is used to generate a suffix for history-excerptor job name.
+        function generate_job_name_suffix() {
+          local buildId
+
+          buildId=$(date +%s)-$RANDOM
+          parameters_map+=(["buildId"]="${buildId}")
+        }
+
+        # This function is used to retrieve Keycloak token.
+        function get_keycloak_client_access_token() {
+          local url token_endpoint token realm client_id client_secret
+
+          realm=$(kubectl get keycloakrealm admin \
+            --template='{{ "{{" }} .spec.realmName }}')
+          client_id=$(kubectl get keycloakclient history-excerpt-history-user-admin \
+            --template='{{ "{{" }} .spec.clientId }}')
+          client_secret=$(kubectl get secret keycloak-history-user-admin-client-secret \
+            --template='{{ "{{" }} .data.clientSecret | base64decode }}')
+          url=$(kubectl get keycloak main \
+            --template='{{ "{{" }} .spec.url }}')
+          token_endpoint="${url}/auth/realms/${realm}/protocol/openid-connect/token"
+          echo "[INFO] Retrieving Keycloak token..."
+          token=$(curl \
+            --retry 5 \
+            --retry-delay 10 \
+            --retry-max-time 60 \
+            --request POST \
+            --header 'Content-Type: application/x-www-form-urlencoded' \
+            --data "grant_type=client_credentials&client_id=${client_id}&client_secret=${client_secret}" \
+            --url "${token_endpoint}" | jq -r .access_token)
+          if [[ $token == null ]]; then
+            echo "[ERROR] Keycloak token for client history-excerpt-history-user-admin has not been received" >&2
+            exit 1
+          else
+            parameters_map+=(["token"]="${token}")
+          fi
+        }
+
+        # This function is used to retrieve docker registry host.
+        function get_docker_registry_host() {
+          local docker_registry
+
+          if [[ "${ARTIFACTS_STORAGE}" == "registry" ]]; then
+            docker_registry=$(kubectl get edpcomponent docker-proxy-registry \
+              --template='{{ "{{" }} .spec.url }}')
+          else
+            docker_registry="docker-registry.control-plane-nexus.svc:5004"
+          fi
+          parameters_map+=(["dockerRegistry"]="${docker_registry}")
+        }
+
+        # This function is used to retrieve registry db schema.
+        function get_db_schema() {
+          local registry_db_name operational_cluster_secret_name operational_pg_user \
+            operational_pod_name db_schema
+
+          registry_db_name="registry"
+          operational_cluster_secret_name="operational-pguser-postgres"
+          operational_pg_user=$(
+            kubectl get secret "${operational_cluster_secret_name}" \
+              --template='{{ "{{" }} .data.user | base64decode }}'
+          )
+          operational_pod_name=$(
+            kubectl get pod \
+              -l postgres-operator.crunchydata.com/patroni=operational-ha \
+              -o jsonpath='{.items[*].metadata.name}'
+          )
+          db_schema=$(kubectl exec "${operational_pod_name}" -c database -- \
+            psql "${registry_db_name}" -U "${operational_pg_user}" -t -c \
+            "select current_schema();")
+          parameters_map+=(["DB_SCHEMA"]="${db_schema}")
+        }
+
+        # This function is used to retrieve datafactory-ceph-bucket bucket name and EDP project name.
+        function get_bucket_and_EDP_project_names() {
+          local backet_name edp_project_name
+
+          backet_name=$(kubectl get ObjectBucketClaim datafactory-ceph-bucket \
+            --template='{{ "{{" }} .spec.bucketName }}')
+          edp_project_name=$(kubectl get configmap registry-pipeline-stage-name \
+            --template='{{ "{{" }} .data.edpProject }}')
+          parameters_map+=(["data.historicBucketName"]="${backet_name}" ["edpProject"]="${edp_project_name}")
+        }
+
+        # This function is used to generate parameters map for history-excerptor job.
+        generate_parameters_map() {
+          generate_job_name_suffix
+          get_keycloak_client_access_token
+          get_docker_registry_host
+          get_db_schema
+          get_bucket_and_EDP_project_names
+        }
+
+        # This function is used to generate --set parameters for history-excerptor job.
+        function generate_helm_set_parameters() {
+          local parameters_map_name parameters keys_list_command keys_list value_command value
+
+          parameters_map_name=$1
+          parameters=""
+          keys_list_command="echo \${!${parameters_map_name}[@]}"
+          keys_list=$(eval $keys_list_command)
+          for key in $keys_list; do
+            value_command="echo \${${parameters_map_name}[$key]}"
+            value=$(eval $value_command)
+            parameters="$parameters --set $key=$value"
+          done
+          echo "$parameters"
+        }
+
+        # This function is used to deploy history-excerptor job.
+        function deploy_history_excerptor_job() {
+          local helm_set_parameters repo_url
+          declare -a helm_set_parameters_array
+
+          generate_parameters_map
+          helm_set_parameters=$(generate_helm_set_parameters parameters_map)
+          IFS=' ' read -r -a helm_set_parameters_array <<< "$helm_set_parameters"
+          pushd ${HISTORY_EXCERPTOR_REPOSITORY_NAME} >/dev/null || exit 1
+
+          helm template history-exerptor-job-"${parameters_map["buildId"]}" deploy-templates -s templates/receive-data-job.yaml \
+            "${helm_set_parameters_array[@]}" >history-excerptor-job.yaml
+          kubectl create -f ./history-excerptor-job.yaml || kubectl replace -f ./history-excerptor-job.yaml
+          kubectl wait --for=condition=complete job/receive-data-job-"${parameters_map["buildId"]}" --timeout=250s
+          repo_url=$(kubectl get job receive-data-job-"${parameters_map["buildId"]}" \
+            --template='{{ "{{" }} .metadata.annotations.link }}')
+
+          popd >/dev/null || exit 1
+          curl --header "X-Access-Token: ${parameters_map["token"]}" \
+            --output "${EXCERPT_FILE_NAME}" "${repo_url}"
+        }
+
+        # This function is used to retrieve and push an excerpt report to Nexus.
+        function push_report_to_nexus() {
+          local repo_name
+          echo "[INFO] Uploading report to Nexus..."
+          if [[ "${ARTIFACTS_STORAGE}" == "registry" ]]; then
+            init_registry_nexus_vars
+            repo_name="edp-maven-releases/${HISTORY_EXCERPTOR_REPOSITORY_NAME}"
+            nexus_url=$(kubectl get edpcomponent nexus \
+              --template='{{ "{{" }} .spec.url }}')
+          else
+            init_platform_nexus_vars
+            repo_name="${NAMESPACE}/${HISTORY_EXCERPTOR_REPOSITORY_NAME}"
+            nexus_url=$(kubectl get cm registry-pipeline-stage-name \
+              --template='{{ "{{" }} .data.platformNexusUrl }}')
+          fi
+          UPLOAD_URL="${NEXUS_BASE_URL}/repository/${repo_name}/excerpt/${FILE_NAME_SUFFIX}/${EXCERPT_FILE_NAME}"
+          REPORT_URL="${nexus_url}/repository/${repo_name}/excerpt/${FILE_NAME_SUFFIX}/${EXCERPT_FILE_NAME}"
+          curl --upload-file "${EXCERPT_FILE_NAME}" \
+          -u "${NEXUS_CI_USERNAME}:${NEXUS_CI_USER_PASSWORD}" \
+          "${UPLOAD_URL}"
+        }
+
+        # This function is used to remove history-excerptor folder.
+        function clean_files() {
+          rm -rf "${HISTORY_EXCERPTOR_REPOSITORY_NAME}"
+        }
+
+        # This function is used to fully clone repo, generate report, push it to Nexus and cleanup.
+        function history_excerptor_report_generation() {
+          clone_history_excerptor_repository
+          create_history_excerptor_resources
+          deploy_history_excerptor_job
+          push_report_to_nexus
+          clean_files
+          echo "REPORT_DOWNLOAD_LINK: ${REPORT_URL}"
+        }
+
+        # This is main function.
+        function main() {
+          history_excerptor_report_generation
+        }
+
+        main "$@"
+{{- end }}

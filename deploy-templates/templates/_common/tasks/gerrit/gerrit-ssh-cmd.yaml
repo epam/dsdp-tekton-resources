@@ -1,0 +1,66 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: gerrit-ssh-cmd
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to run gerrit votes using ssh.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to run gerrit votes using ssh.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: ssh_gerrit_command
+      description: The gerrit command you want to run over ssh.
+      type: string
+  steps:
+    - name: gerrit-ssh-cmd
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: SSH_GERRIT_COMMAND
+          value: $(params.ssh_gerrit_command)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        SSH_GERRIT_COMMAND="${SSH_GERRIT_COMMAND:-version}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        function gerrit_ssh_cmd() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name gerrit_username
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          gerrit_username=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode  {{ "}}" }}' > ./id_rsa \
+
+            && chmod 400 ./id_rsa
+
+          ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no \
+            -i ./id_rsa -p "${gerrit_ssh_port}" "${gerrit_username}@${gerrit_host}" \
+            gerrit "${SSH_GERRIT_COMMAND}" || true
+        }
+
+        function main() {
+          gerrit_ssh_cmd
+        }
+
+        main "$@"
+{{- end }}

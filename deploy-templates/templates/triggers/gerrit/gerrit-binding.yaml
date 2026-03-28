@@ -1,0 +1,20 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: gerrit-binding
+spec:
+  params:
+    - name: gerrit_project
+      value: $(body.change.project)
+    - name: gerrit_refspec
+      value: $(body.patchSet.ref)
+    - name: gerrit_branch
+      value: $(body.change.branch)
+    - name: gerrit_change_number
+      value: $(body.change.number)
+    - name: gerrit_patchset_number
+      value: $(body.patchSet.number)
+    - name: gerrit_commit_message
+      value: $(body.change.commitMessage)
+{{- end }}

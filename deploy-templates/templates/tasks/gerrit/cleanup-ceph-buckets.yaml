@@ -1,0 +1,100 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-ceph-buckets
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to delete files in the Ceph buckets.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to delete files in the Ceph buckets.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  {{- if and .Values.s3.tls .Values.s3.caSecret.name }}
+  volumes:
+    - name: s3-ca
+      secret:
+        secretName: {{ .Values.s3.caSecret.name | quote }}
+  {{- end }}
+  steps:
+    - name: cleanup-ceph-buckets
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: S3_TLS
+          value: {{ .Values.s3.tls | quote }}
+        {{- if and .Values.s3.tls .Values.s3.caSecret.name }}
+        - name: AWS_CA_BUNDLE
+          value: {{ include "s3.caCertPath" . | quote }}
+        {{- end }}
+      {{- if and .Values.s3.tls .Values.s3.caSecret.name }}
+      volumeMounts:
+        - name: s3-ca
+          mountPath: {{ .Values.s3.caSecret.mountPath | quote }}
+          readOnly: true
+      {{- end }}
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        S3_PROTOCOL="http"
+        if [[ "${S3_TLS}" == "true" ]]; then
+          S3_PROTOCOL="https"
+        fi
+
+        function cleanup_ceph_buckets() {
+          local object_bucket_claim object_bucket_name bucket_host bucket_name
+          for object_bucket_claim in $(kubectl get objectbucketclaims -o json \
+            | jq -r '.items[] | select(.metadata.annotations["meta.helm.sh/release-name"] == "registry-configuration") | .metadata.name'
+          ); do
+            AWS_ACCESS_KEY_ID=$(
+              kubectl get secret "${object_bucket_claim}" \
+                --template='{{ "{{" }} .data.AWS_ACCESS_KEY_ID | base64decode {{ "}}" }}'
+            )
+            AWS_SECRET_ACCESS_KEY=$(
+              kubectl get secret "${object_bucket_claim}" \
+                --template='{{ "{{" }} .data.AWS_SECRET_ACCESS_KEY | base64decode {{ "}}" }}'
+            )
+            export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+            object_bucket_name=$(
+              kubectl get objectbucketclaim "${object_bucket_claim}" \
+                -o jsonpath='{.spec.objectBucketName}'
+            )
+            bucket_host=$(
+              kubectl get objectbucket "${object_bucket_name}" \
+                -o jsonpath='{.spec.endpoint.bucketHost}'
+            )
+            bucket_name=$(
+              kubectl get objectbucket "${object_bucket_name}" \
+                -o jsonpath='{.spec.endpoint.bucketName}'
+            )
+            echo "[INFO] Deleting all objects in the bucket - ${bucket_name}..."
+            aws s3 rm "s3://${bucket_name}" --recursive --endpoint-url "${S3_PROTOCOL}://${bucket_host}"
+            echo "[INFO] All objects in the bucket ${bucket_name} have been successfully deleted"
+            unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+          done
+        }
+
+        function main() {
+          cleanup_ceph_buckets
+        }
+
+        main "$@"
+
+{{- end }}

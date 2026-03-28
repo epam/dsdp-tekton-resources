@@ -1,0 +1,330 @@
+{{- if eq .Values.gitServer.provider "gerrit" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: deploy-bp-webservice-gateway
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used for deploying bp-webservice-gateway.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used for deploying bp-webservice-gateway.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: gerrit_project
+      type: string
+    - name: dns_wildcard
+      type: string
+  steps:
+    - name: deploy-bp-webservice-gateway
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GERRIT_PROJECT
+          value: $(params.gerrit_project)
+        - name: DNS_WILDCARD
+          value: $(params.dns_wildcard)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        DNS_WILDCARD="${DNS_WILDCARD:-edp}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATION_REPOSITORY_NAME="${GERRIT_PROJECT:-registry-regulations}"
+        BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME="bp-webservice-gateway"
+        BP_WEBSERVICE_GATEWAY_GENERATED_DIR="/tmp/${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}-generated"
+        BP_WEBSERVICE_GATEWAY_CODEBASE_VERSION=$(
+          kubectl get codebase "${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}" -o jsonpath='{.spec.versioning.startFrom}'
+        )
+        COMPONENTS_REPOSITORIES=(
+          "${REGISTRY_REGULATION_REPOSITORY_NAME}" "${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}"
+        )
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        STAGE_FOLDER_NAME="ext-integrations"
+        STAGE_NAME="deploy-${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}"
+        SERVICE_GENERATION_UTILITY_JAR="/utilities/service-generation-utility/service-generation-utility.jar"
+        CLI_OPT="--file=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}/inbound.yml"
+        BP_WEBSERVICE_GATEWAY_DIR="$(pwd)/${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}"
+        REGISTRY_REGULATION_DIR="$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+
+        declare STAGE_STATE_CHANGED GERRIT_USERNAME
+        readonly NAMESPACE REGISTRY_REGULATION_REPOSITORY_NAME COMPONENTS_REPOSITORIES \
+          REGISTRY_REGULATIONS_CLI_JAR STAGE_FOLDER_NAME STAGE_NAME \
+          SERVICE_GENERATION_UTILITY_JAR BP_WEBSERVICE_GATEWAY_GENERATED_DIR \
+          BP_WEBSERVICE_GATEWAY_CODEBASE_VERSION BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME \
+          CLI_OPT BP_WEBSERVICE_GATEWAY_DIR REGISTRY_REGULATION_DIR
+
+        function clone_repository() {
+          local gerrit_host gerrit_ssh_port gerrit_ssh_secret_name
+          gerrit_host=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitHost}')
+          gerrit_ssh_port=$(kubectl get gitserver gerrit -o jsonpath='{.spec.sshPort}')
+          gerrit_ssh_secret_name="gerrit-ciuser-sshkey"
+          GERRIT_USERNAME=$(kubectl get gitserver gerrit -o jsonpath='{.spec.gitUser}')
+          kubectl get secret "${gerrit_ssh_secret_name}" \
+            --template='{{ "{{" }} .data.id_rsa | base64decode {{ "}}" }}' > ./id_rsa \
+            && chmod 400 ./id_rsa
+          GIT_SSH_COMMAND="ssh -o PubkeyAcceptedKeyTypes=ssh-rsa -o StrictHostKeyChecking=no -i $(pwd)/id_rsa"
+          export GIT_SSH_COMMAND
+
+          for component_repository in "${COMPONENTS_REPOSITORIES[@]}"; do
+            echo "[INFO] Cloning ${component_repository} repository"
+            git clone "ssh://${GERRIT_USERNAME}@${gerrit_host}:${gerrit_ssh_port}/${component_repository}"
+          done
+        }
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function remove_build_config() {
+          local build_config_name is_build_config_exists
+
+          build_config_name="${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}-master"
+          is_build_config_exists=$(kubectl get buildconfig "${build_config_name}" --ignore-not-found)
+          is_build_config_exists=$(echo "${is_build_config_exists}" | tr -d ' ')
+          if [[ "${is_build_config_exists}" != "" ]]; then
+            echo "[INFO] Deleting BuildConfig - ${build_config_name}"
+            kubectl delete buildconfig "${build_config_name}" || true
+          else
+            echo "[INFO] There is no buildconfig - ${build_config_name}"
+          fi
+        }
+
+        function set_git_config() {
+          echo "[INFO] Setting git global config"
+          git config --global user.email "${GERRIT_USERNAME}@epam.com"
+          git config --global user.name "${GERRIT_USERNAME}"
+          git config --global push.default matching
+        }
+
+        function uninstall_bp_webservice_gateway_helm_release() {
+          if helm list | grep -q "${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}"; then
+            echo "[INFO] Uninstalling helm release - ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}"
+            helm uninstall "${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}" || true
+          else
+            echo "[INFO] There is no helm release - ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}"
+          fi
+        }
+
+        function reset_hard_to_default_commit() {
+          local current_commit_message
+          set_git_config
+          pushd "${BP_WEBSERVICE_GATEWAY_DIR}" >/dev/null || exit 1
+          current_commit_message=$(git log -1 --format=%s)
+          if [[ "${current_commit_message}" == *"generated"* ]]; then
+            echo "[INFO] Hard reset to the previous commit"
+            git reset --hard HEAD~1
+            echo "[INFO] Force pushing previous commit"
+            git push --force origin master
+            uninstall_bp_webservice_gateway_helm_release
+          else
+            echo "[INFO] Nothing to rollback in repository - ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}"
+          fi
+          popd >/dev/null || exit 1
+        }
+
+        function delete_bp_webservice_gateway() {
+          remove_build_config
+          reset_hard_to_default_commit
+        }
+
+        function add_security_context_constraints() {
+          echo "[INFO] Adding Security Context Constraints to ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}..."
+          local security_context_constraints
+          security_context_constraints=("anyuid" "privileged")
+
+          for scc in "${security_context_constraints[@]}"; do
+            oc adm policy add-scc-to-user "${scc}" \
+              -z "${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}" \
+              -n "${NAMESPACE}"
+          done
+          echo "[INFO] Security Context Constraints have been successfully added to ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}"
+        }
+
+        function generate_bp_webservice_gateway() {
+          echo "[INFO] Generating component - ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}..."
+          mkdir -p "${BP_WEBSERVICE_GATEWAY_GENERATED_DIR}"
+          pushd "${BP_WEBSERVICE_GATEWAY_GENERATED_DIR}" >/dev/null || exit 1
+          java -jar -Dsettings="$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/settings.yaml" \
+            -Ddefinitions="$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/${STAGE_FOLDER_NAME}/inbound.yml" \
+            -Dspring.profiles.active=db-less-mode \
+            "${SERVICE_GENERATION_UTILITY_JAR}" \
+            --module="${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}"
+          popd >/dev/null || exit 1
+          echo "[INFO] ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME} component has been successfully generated"
+        }
+
+        function push_generated_bp_webservice_gateway_code() {
+          echo "[INFO] Pushing generated ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME} code..."
+          pushd "${BP_WEBSERVICE_GATEWAY_DIR}" >/dev/null || exit 1
+          rm -rf deploy-templates
+          cp -R "${BP_WEBSERVICE_GATEWAY_GENERATED_DIR}/${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}"/* ./
+
+          xml edit --inplace --update "//_:project/_:version" \
+            --value "${BP_WEBSERVICE_GATEWAY_CODEBASE_VERSION}" pom.xml
+          yq write --inplace deploy-templates/Chart.yaml appVersion "${BP_WEBSERVICE_GATEWAY_CODEBASE_VERSION}"
+          yq write --inplace deploy-templates/Chart.yaml version "${BP_WEBSERVICE_GATEWAY_CODEBASE_VERSION}"
+
+          git add -A \
+          && git commit -m "Service generated" \
+          && git push origin master
+
+          popd >/dev/null || exit 1
+          echo "[INFO] ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME} code has been successfully pushed."
+        }
+
+        function trigger_build_bp_webservice_gateway_pipeline() {
+          if tkn pipeline start bp-webservice-gateway-build-image \
+            --showlog \
+            --exit-with-pipelinerun-error \
+            --workspace name=source,emptyDir="" \
+            --use-param-defaults; then
+            echo "[INFO] Pipeline ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}-build-image has been succeeded!"
+          else
+            echo "[ERROR] Pipeline ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}-build-image has been failed!" >&2
+            exit 1
+          fi
+        }
+
+        function upgrade_bp_webservice_gateway_helm_release() {
+          echo "[INFO] Upgrading release - ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}..."
+          local bp_webservice_gateway_image platform_keycloak_url \
+            platform_keycloak_custom_url artifacts_storage nexus_pull_secret \
+            cd_pipeline_name cd_pipeline_stage_name stage_name tembita_ip_list \
+            helm_upgrade helm_set_values
+          local -A bp_webservice_gateway_helm_release_parameters
+          artifacts_storage=$(
+            helm get values registry-configuration \
+            | grep 'artifactsStorage: ' \
+            | awk '{print $2}'
+          )
+          bp_webservice_gateway_image=$(
+            kubectl get buildconfig "${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}-master" \
+              -o jsonpath='{.spec.output.to.name}'
+          )
+          platform_keycloak_url=$(kubectl get keycloak main -o jsonpath='{.spec.url}')
+          platform_keycloak_custom_url=$(
+            helm get values registry-configuration \
+            | grep 'customHost: ' \
+            | awk '{print $2}'
+          )
+          platform_keycloak_custom_url=$(
+            helm get values registry-configuration \
+            | grep 'customHost: ' \
+            | awk '{print $2}'
+          )
+          if [[ "${artifacts_storage}" == "registry" ]]; then
+            nexus_pull_secret="nexus-docker-registry-namespaced"
+          else
+            nexus_pull_secret="platform-nexus-docker-registry-namespaced"
+          fi
+          cd_pipeline_name=$(
+            kubectl get configmap registry-pipeline-stage-name \
+              -o jsonpath='{.data.cdPipelineName}'
+          )
+          cd_pipeline_stage_name=$(
+            kubectl get configmap registry-pipeline-stage-name \
+              -o jsonpath='{.data.cdPipelineStageName}'
+          )
+          trembita_ip_list=$(
+            helm get values registry-configuration \
+            | yq read --tojson - 'trembita.ipList' \
+            | jq -r 'join(",")'
+          )
+          tembita_ip_list="{${trembita_ip_list}}"
+          stage_name=$(helm get values registry-configuration | yq read - 'stageName')
+          bp_webservice_gateway_helm_release_parameters=(
+            ["dnsWildcard"]="${DNS_WILDCARD}"
+            ["image.name"]="${bp_webservice_gateway_image%:"${BP_WEBSERVICE_GATEWAY_CODEBASE_VERSION}"}"
+            ["image.version"]="${BP_WEBSERVICE_GATEWAY_CODEBASE_VERSION}"
+            ["keycloak.url"]="${platform_keycloak_url}/auth"
+            ["nexusPullSecret"]="${nexus_pull_secret}"
+            ["cdPipelineName"]="${cd_pipeline_name}"
+            ["cdPipelineStageName"]="${cd_pipeline_stage_name}"
+            ["keycloak.customHost"]="${platform_keycloak_custom_url}"
+            ["trembita.ipList"]="${tembita_ip_list}"
+            ["stageName"]="${stage_name}"
+          )
+
+          for key in "${!bp_webservice_gateway_helm_release_parameters[@]}"; do
+            helm_set_values+=" --set ${key}=${bp_webservice_gateway_helm_release_parameters[${key}]}"
+          done
+
+          pushd "${BP_WEBSERVICE_GATEWAY_DIR}/deploy-templates" >/dev/null || exit 1
+          helm get values registry-configuration \
+          | yq read --printMode pv  - 'global' > "${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}-global-values.yaml"
+          helm_upgrade="helm upgrade --install ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME} ."
+          helm_upgrade+=" --wait --values ${BP_WEBSERVICE_GATEWAY_REPOSITORY_NAME}-global-values.yaml"
+          helm_upgrade+=" --namespace ${NAMESPACE} ${helm_set_values}"
+          eval "${helm_upgrade}"
+          popd >/dev/null || exit 1
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        function clean_files() {
+          rm -rf "${BP_WEBSERVICE_GATEWAY_DIR}"
+          rm -rf "${REGISTRY_REGULATION_DIR}"
+          rm -rf "${BP_WEBSERVICE_GATEWAY_GENERATED_DIR}"
+        }
+
+        trap clean_files EXIT
+
+        function deploy_bp_webservice_gateway() {
+          clone_repository
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+
+          echo "[INFO] Looking for the latest changes in ${STAGE_FOLDER_NAME} directory..."
+          if [[ "$(is_stage_state_changed)" == "true" ]]; then
+            delete_bp_webservice_gateway
+            add_security_context_constraints
+            generate_bp_webservice_gateway
+            push_generated_bp_webservice_gateway_code
+            trigger_build_bp_webservice_gateway_pipeline
+            upgrade_bp_webservice_gateway_helm_release
+            save_stage_state
+          elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+            echo "[INFO] Skipping ${STAGE_NAME} stage due to no changes"
+          else
+            echo "[ERROR] Filed to retrieve ${STAGE_NAME} stage status" >&2
+            exit 1
+          fi
+
+          popd >/dev/null || exit 1
+        }
+
+        function main() {
+          deploy_bp_webservice_gateway
+        }
+
+        main "$@"
+{{- end }}
