@@ -1,0 +1,179 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: sign-and-upload-artifact
+spec:
+  description: >
+    target_cluster is the caller's own explicitly-declared list, already
+    validated cluster-by-cluster by migration-allowlist-check upstream in the
+    pipeline, and is written into the manifest as-is -- it IS the manifest's
+    authoritative access-control field; there is no second, separately-
+    computed list to keep in sync with it.
+
+    Uploads to THIS cluster's own bucket by default (<clusterName>-<namespace>-
+    strapi-migration-artifacts). When all three s3_* params are provided the
+    task uses the caller-supplied bucket instead. Credentials are resolved at
+    runtime from the named Secret and are never written to disk.
+
+    The bucket itself is created by buckets-bootstrap (admin-credentialed) as
+    part of normal environment provisioning, before this pipeline could ever
+    run -- this Task's own credential is deliberately scoped too narrowly to
+    create a bucket itself (see check-bucket-ready below), which is a security
+    property, not a gap.
+
+    TODO before deploying: no confirmed real Cosign image reference exists
+    anywhere else in this repo -- verify/mirror one into
+    {{ .Values.global.imageRegistry }}/{{ .Values.global.imageSpace }}
+    before relying on the placeholder below.
+  params:
+    - name: source_cluster
+      type: string
+    - name: target_cluster
+      type: string
+      description: "Comma-separated list of target cluster names (written into manifest as target_cluster array)"
+    - name: s3_url
+      type: string
+      default: ""
+      description: "Custom S3 endpoint URL. All three s3_* params must be provided to activate a custom bucket."
+    - name: s3_bucket
+      type: string
+      default: ""
+      description: "Custom S3 bucket name. All three s3_* params must be provided to activate a custom bucket."
+    - name: s3_secret_name
+      type: string
+      default: ""
+      description: "Kubernetes Secret with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY for the custom bucket."
+  results:
+    - name: migration_id
+      description: "Unique export identifier (<source_cluster>-<timestamp>) — use as migration_id param in strapi-content-import"
+  workspaces:
+    - name: source
+  steps:
+    - name: check-bucket-ready
+      image: {{ include "pipeline.agent.alpine" . }}
+      env:
+        - name: DEFAULT_MINIO_URL
+          value: {{ .Values.s3.minioUrl | quote }}
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: strapi-migration-artifacts
+              key: AWS_ACCESS_KEY_ID
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: strapi-migration-artifacts
+              key: AWS_SECRET_ACCESS_KEY
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        S3_SET=0
+        [[ -n "$(params.s3_url)" ]]         && S3_SET=$(( S3_SET + 1 )) || true
+        [[ -n "$(params.s3_bucket)" ]]      && S3_SET=$(( S3_SET + 1 )) || true
+        [[ -n "$(params.s3_secret_name)" ]] && S3_SET=$(( S3_SET + 1 )) || true
+        if [[ $S3_SET -gt 0 && $S3_SET -lt 3 ]]; then
+          echo "ERROR: s3_url, s3_bucket, and s3_secret_name must all be provided together or none (got ${S3_SET}/3)"
+          exit 1
+        fi
+        if [[ $S3_SET -eq 3 ]]; then
+          ENDPOINT="$(params.s3_url)"
+          BUCKET="$(params.s3_bucket)"
+          export AWS_ACCESS_KEY_ID=$(kubectl get secret "$(params.s3_secret_name)" \
+            -o jsonpath='{.data.AWS_ACCESS_KEY_ID}' | base64 -d)
+          export AWS_SECRET_ACCESS_KEY=$(kubectl get secret "$(params.s3_secret_name)" \
+            -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 -d)
+        else
+          ENDPOINT="$DEFAULT_MINIO_URL"
+          BUCKET="$(params.source_cluster)-{{ .Release.Namespace }}-strapi-migration-artifacts"
+        fi
+        if ! aws s3 ls "s3://${BUCKET}" --endpoint-url "$ENDPOINT" >/dev/null 2>&1; then
+          if [[ $S3_SET -eq 3 ]]; then
+            echo "Custom bucket '${BUCKET}' at '${ENDPOINT}' does not exist or is not reachable with the provided credentials."
+          else
+            echo "Bucket '${BUCKET}' does not exist or isn't reachable with this credential."
+            echo "This bucket is provisioned by buckets-bootstrap as part of normal"
+            echo "environment setup, before this pipeline can run -- it should already"
+            echo "exist. Refusing to proceed rather than fail confusingly at upload time."
+          fi
+          exit 1
+        fi
+        echo "Bucket '${BUCKET}' is ready."
+
+    - name: build-manifest
+      image: {{ include "pipeline.agent.alpine" . }}
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        cd $(workspaces.source.path)
+        MIGRATION_ID="$(params.source_cluster)-$(date -u +%Y%m%dT%H%M%SZ)"
+        SHA256=$(cut -d' ' -f1 strapi-export.tar.sha256)
+        IFS=',' read -ra TC_ARRAY <<< "$(params.target_cluster)"
+        TARGET_CLUSTER_JSON=$(printf '%s\n' "${TC_ARRAY[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+        jq -n \
+          --arg mid    "$MIGRATION_ID" \
+          --arg src    "$(params.source_cluster)" \
+          --argjson tc "$TARGET_CLUSTER_JSON" \
+          --arg ts     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          --arg sha    "$SHA256" \
+          '{"schema_version":"1","migration_id":$mid,"source_cluster":$src,"target_cluster":$tc,"triggered_at":$ts,"components":[{"name":"content-export.tar","path":"strapi-export.tar","sha256":$sha}],"draft_content_included":true}' \
+          > manifest.json
+        echo -n "$MIGRATION_ID" > migration-id.txt
+        echo -n "$MIGRATION_ID" > $(results.migration_id.path)
+        echo "migration_id: ${MIGRATION_ID}"
+
+    # TODO: uncomment when strapi-migration-cosign-key secret is provisioned
+    # - name: sign-manifest
+    #   image: "{{ .Values.global.imageRegistry }}/{{ .Values.global.imageSpace }}/cosign:latest"
+    #   env:
+    #     - name: COSIGN_KEY_PATH
+    #       value: /etc/cosign/cosign.key
+    #   volumeMounts:
+    #     - name: cosign-key
+    #       mountPath: /etc/cosign
+    #       readOnly: true
+    #   script: |
+    #     #!/usr/bin/env bash
+    #     set -euo pipefail
+    #     cd $(workspaces.source.path)
+    #     cosign sign-blob --key "$COSIGN_KEY_PATH" manifest.json > manifest.json.sig
+
+    - name: upload-to-bucket
+      image: {{ include "pipeline.agent.alpine" . }}
+      env:
+        - name: DEFAULT_MINIO_URL
+          value: {{ .Values.s3.minioUrl | quote }}
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: strapi-migration-artifacts
+              key: AWS_ACCESS_KEY_ID
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: strapi-migration-artifacts
+              key: AWS_SECRET_ACCESS_KEY
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        cd $(workspaces.source.path)
+        if [[ -n "$(params.s3_url)" && -n "$(params.s3_bucket)" && -n "$(params.s3_secret_name)" ]]; then
+          ENDPOINT="$(params.s3_url)"
+          BUCKET="$(params.s3_bucket)"
+          export AWS_ACCESS_KEY_ID=$(kubectl get secret "$(params.s3_secret_name)" \
+            -o jsonpath='{.data.AWS_ACCESS_KEY_ID}' | base64 -d)
+          export AWS_SECRET_ACCESS_KEY=$(kubectl get secret "$(params.s3_secret_name)" \
+            -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 -d)
+        else
+          ENDPOINT="$DEFAULT_MINIO_URL"
+          BUCKET="$(params.source_cluster)-{{ .Release.Namespace }}-strapi-migration-artifacts"
+        fi
+        MIGRATION_ID=$(cat migration-id.txt)
+        aws s3 cp strapi-export.tar        "s3://${BUCKET}/${MIGRATION_ID}/strapi-export.tar"        --endpoint-url "$ENDPOINT"
+        aws s3 cp strapi-export.tar.sha256 "s3://${BUCKET}/${MIGRATION_ID}/strapi-export.tar.sha256" --endpoint-url "$ENDPOINT"
+        aws s3 cp manifest.json            "s3://${BUCKET}/${MIGRATION_ID}/manifest.json"            --endpoint-url "$ENDPOINT"
+  # volumes:
+  #   - name: cosign-key
+  #     secret:
+  #       secretName: strapi-migration-cosign-key
+{{- end }}

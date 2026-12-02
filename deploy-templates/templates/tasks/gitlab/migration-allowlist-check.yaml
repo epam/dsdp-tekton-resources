@@ -1,0 +1,147 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: migration-allowlist-check
+spec:
+  description: >
+    Callers identify a
+    SPECIFIC cluster (source_cluster / target_cluster), never a bare category
+    string -- category (and therefore perimeter) is always DERIVED from the
+    cluster_to_category table in migration-envs-allowlist, never asserted
+    independently by the caller, so there's no way to declare a cluster name
+    and a category that disagree.
+
+    target_cluster is a comma-separated list of cluster names. Every element
+    must independently resolve to a known cluster AND pass the allow-list
+    check, or the whole check fails closed -- no partial-allow.
+
+  params:
+    - name: source_cluster
+      type: string
+    - name: target_cluster
+      type: string
+      description: "Comma-separated list of target cluster names (e.g. azin-stage-cluster1,azin-ff-cluster1)"
+  results:
+    - name: allowed
+      description: "'true' or 'false' -- false if even ONE declared target fails validation"
+  steps:
+    - name: verify-current-cluster-identity
+      image: {{ include "pipeline.agent.alpine" . }}
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=',' read -ra TARGETS <<< "$(params.target_cluster)"
+        for i in "${!TARGETS[@]}"; do
+          TARGETS[$i]=$(echo "${TARGETS[$i]}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        done
+        # cluster-environment-metadata is the authoritative deployed-time identity for this
+        # cluster -- it is baked in by Helm, never supplied by a pipeline caller.
+        THIS_CLUSTER_NAME=$(kubectl get configmap cluster-environment-metadata \
+          -o jsonpath='{.data.environment}')
+        if [[ -z "$THIS_CLUSTER_NAME" ]]; then
+          echo "ERROR: cluster-environment-metadata ConfigMap not found or 'environment' key missing."
+          echo "Deploy the Helm chart before running migration pipelines."
+          exit 1
+        fi
+
+        # source_cluster (Export) or one of the target_cluster elements
+        # (Import) must match this cluster's own actual identity.
+        FOUND_MATCH="false"
+        [[ "$(params.source_cluster)" == "$THIS_CLUSTER_NAME" ]] && FOUND_MATCH="true"
+        for T in "${TARGETS[@]}"; do
+          [[ "$T" == "$THIS_CLUSTER_NAME" ]] && FOUND_MATCH="true"
+        done
+        if [[ "$FOUND_MATCH" != "true" ]]; then
+          echo "ERROR: Neither source_cluster='$(params.source_cluster)' nor any declared"
+          echo "       target_cluster matches this cluster's identity ('${THIS_CLUSTER_NAME}')."
+          exit 1
+        fi
+
+        echo "Cluster identity verified: THIS_CLUSTER_NAME=${THIS_CLUSTER_NAME}"
+
+    - name: lookup-and-decide
+      image: {{ include "pipeline.agent.alpine" . }}
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=',' read -ra TARGETS <<< "$(params.target_cluster)"
+        for i in "${!TARGETS[@]}"; do
+          TARGETS[$i]=$(echo "${TARGETS[$i]}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        done
+        SOURCE_CLUSTER="$(params.source_cluster)"
+        ALLOWLIST=$(kubectl get configmap migration-envs-allowlist -o jsonpath='{.data.allowlist\.yaml}')
+
+        resolve_category() {
+          local cluster="$1"
+          CLUSTER="$cluster" yq e '.cluster_to_category | to_entries | .[] | select(.value[] == strenv(CLUSTER)) | .key' - <<< "$ALLOWLIST"
+        }
+
+        SOURCE_CATEGORY=$(resolve_category "$SOURCE_CLUSTER")
+        if [[ -z "$SOURCE_CATEGORY" ]]; then
+          echo "DENY: source_cluster '${SOURCE_CLUSTER}' is not a known cluster in cluster_to_category."
+          echo -n "false" > $(results.allowed.path)
+          exit 0
+        fi
+
+        # NOTE: relies on yq's `path` returning the map KEY ("idp"/"idda"),
+        # not a numeric index, when iterating an object with `[]`. Confirm
+        # against your installed yq flavor before trusting this.
+        SOURCE_GROUP=$(SOURCE_CATEGORY="$SOURCE_CATEGORY" yq e '.interchangeable_groups[] | select(.categories[] == strenv(SOURCE_CATEGORY)) | path | .[-1]' - <<< "$ALLOWLIST")
+        PATH_TARGETS=$(SOURCE_CATEGORY="$SOURCE_CATEGORY" yq e '.allowed_paths[strenv(SOURCE_CATEGORY)] // [] | .[]' - <<< "$ALLOWLIST")
+
+        ALL_VALID="true"
+        TARGET_LIST=""
+        for TARGET_CLUSTER in "${TARGETS[@]}"; do
+          TARGET_LIST="${TARGET_LIST} ${TARGET_CLUSTER}"
+          TARGET_CATEGORY=$(resolve_category "$TARGET_CLUSTER")
+          if [[ -z "$TARGET_CATEGORY" ]]; then
+            echo "DENY: target_cluster '${TARGET_CLUSTER}' is not a known cluster in cluster_to_category."
+            ALL_VALID="false"
+            continue
+          fi
+
+          TARGET_GROUP=$(TARGET_CATEGORY="$TARGET_CATEGORY" yq e '.interchangeable_groups[] | select(.categories[] == strenv(TARGET_CATEGORY)) | path | .[-1]' - <<< "$ALLOWLIST")
+
+          IS_SAME_GROUP="false"
+          if [[ -n "$SOURCE_GROUP" && "$SOURCE_GROUP" == "$TARGET_GROUP" ]]; then
+            IS_SAME_GROUP="true"
+          fi
+
+          IS_IN_PATHS="false"
+          grep -qx "$TARGET_CATEGORY" <<< "$PATH_TARGETS" && IS_IN_PATHS="true"
+
+          if [[ "$IS_SAME_GROUP" != "true" && "$IS_IN_PATHS" != "true" ]]; then
+            echo "DENY: ${SOURCE_CATEGORY} (${SOURCE_CLUSTER}) -> ${TARGET_CATEGORY} (${TARGET_CLUSTER}) is not an allowed path"
+            ALL_VALID="false"
+          fi
+        done
+
+        echo -n "$ALL_VALID" > $(results.allowed.path)
+        [[ "$ALL_VALID" == "true" ]] && echo "ALLOW: ${SOURCE_CLUSTER} (${SOURCE_CATEGORY}) -> [${TARGET_LIST}] -- every declared target validated"
+
+    - name: audit-log
+      image: {{ include "pipeline.agent.alpine" . }}
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=',' read -ra TARGETS <<< "$(params.target_cluster)"
+        for i in "${!TARGETS[@]}"; do
+          TARGETS[$i]=$(echo "${TARGETS[$i]}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        done
+        ALLOWED=$(cat $(results.allowed.path))
+        EVENT_TYPE="allow_list_denied"
+        [[ "$ALLOWED" == "true" ]] && EVENT_TYPE="allow_list_approved"
+        TARGET_JSON=$(printf '%s\n' "${TARGETS[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+        echo "{\"event_type\":\"${EVENT_TYPE}\",\"source_cluster\":\"$(params.source_cluster)\",\"target_cluster\":${TARGET_JSON},\"pipeline_run\":\"$(context.pipelineRun.name)\"}"
+
+    - name: fail-if-denied
+      image: {{ include "pipeline.agent.alpine" . }}
+      script: |
+        #!/usr/bin/env bash
+        ALLOWED=$(cat $(results.allowed.path))
+        if [[ "$ALLOWED" != "true" ]]; then
+          echo "Migration denied by allowlist -- failing pipeline."
+          exit 1
+        fi
+{{- end }}

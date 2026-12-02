@@ -1,0 +1,272 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+{{- $secrets := list (dict "name" "keycloak-cicd-deployer" "secret" "keycloak-client-cicd-deployer-realm-admin-secret" "keys" (list "clientSecret")) }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: process-forms
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to process forms.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to process forms.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: action
+      description: deploy or cleanup.
+      type: string
+      default: "deploy"
+  steps:
+    - name: process-forms
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        {{- include "tekton-resources.secretEnv" $secrets | nindent 8 }}
+        - name: ACTION
+          value: $(params.action)
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+        {{- include "bash.xtraceHelpers" . | nindent 8 }}
+        {{- include "bash.curlSecretHelper" . | nindent 8 }}
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        ACTION="${ACTION:-deploy}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        REGISTRY_REGULATION_DIR="$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+
+        STAGE_FOLDER_NAME="forms"
+        STAGE_NAME="process-forms"
+        FORM_PROVIDER_URL="http://form-schema-provider:8080/api/forms"
+        CLI_OPT="--file-detailed=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}"
+
+        declare -a CHANGED_FILES DELETED_FILES TOKEN
+
+        readonly NAMESPACE REGISTRY_REGULATIONS_CLI_JAR REGISTRY_REGULATION_REPOSITORY_NAME \
+          REGISTRY_REGULATION_DIR STAGE_FOLDER_NAME STAGE_NAME FORM_PROVIDER_URL CLI_OPT ACTION
+
+        function ensure_registry_regulations_repository() {
+          if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
+            echo "[ERROR] Expected cloned repository ${REGISTRY_REGULATION_REPOSITORY_NAME} in workspace; run clone-registry-regulations first" >&2
+            exit 1
+          fi
+        }
+
+        function is_stage_state_changed() {
+          local -a all_changed_files all_deleted_files
+          local plan_output
+
+          echo "[INFO] Checking if the stage status has changed since the previous run."
+          plan_output=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}"
+          )
+
+          all_changed_files=$(echo "${plan_output}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+
+          all_deleted_files=$(echo "${plan_output}" \
+            | awk -F'PlanDeletedExecutionStart ' '{print $2}' \
+            | awk -F' PlanDeletedExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+
+          IFS=',' read -r -a changed_files_array <<< "${all_changed_files}"
+          for file in "${changed_files_array[@]}"; do
+            if [[ "${file}" != *".gitkeep"* ]]; then
+              CHANGED_FILES+=("${REGISTRY_REGULATION_DIR}/${file}")
+            fi
+          done
+
+          IFS=',' read -r -a deleted_files_array <<< "${all_deleted_files}"
+          for file in "${deleted_files_array[@]}"; do
+            if [[ -n "${file}" && "${file}" != *".gitkeep"* ]]; then
+              form_name=$(basename "${file}" .json)
+              DELETED_FILES+=("${form_name}")
+            fi
+          done
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          echo "[INFO] The new state of the ${STAGE_NAME} stage has been successfully saved"
+        }
+
+        function get_keycloak_client_access_token() {
+          local realm client_id client_secret url token_endpoint token
+
+          realm=$(kubectl get keycloakrealm admin \
+            --template='{{ "{{" }} .spec.realmName {{ "}}" }}')
+          client_id=$(kubectl get keycloakclient cicd-deployer \
+            --template='{{ "{{" }} .spec.clientId {{ "}}" }}')
+          url='{{ include "keycloak.url" . }}'
+          token_endpoint="${url}/auth/realms/${realm}/protocol/openid-connect/token"
+          echo "[INFO] Retrieving Keycloak token..." >&2
+          xtrace_off
+          client_secret=$(secret_value KEYCLOAK_CICD_DEPLOYER_CLIENTSECRET)
+          token=$(curl_secret data "grant_type=client_credentials&client_id=${client_id}&client_secret=${client_secret}" -- \
+            --silent \
+            --retry 5 \
+            --retry-delay 10 \
+            --retry-max-time 60 \
+            --request POST \
+            --header 'Content-Type: application/x-www-form-urlencoded' \
+            --url "${token_endpoint}" | jq -r .access_token)
+          if [[ ${token} == null ]]; then
+            echo "[ERROR] Keycloak token for client cicd-deployer has not been received" >&2
+            exit 1
+          fi
+          echo "${token}"
+          xtrace_restore
+        }
+
+        function get_all_form_names() {
+          local forms_files form_name
+          shopt -s nullglob
+          forms_files=("${STAGE_FOLDER_NAME}"/*.json)
+
+          if [[ ${#forms_files[@]} -eq 0 ]]; then
+            echo "[INFO] No forms found in the ${STAGE_FOLDER_NAME} directory" >&2
+            return
+          fi
+
+          for file in "${forms_files[@]}"; do
+            form_name=$(basename "${file}" .json)
+            echo "${form_name}"
+          done
+        }
+
+        function deploy_form() {
+          local file form_name exists_response_code
+          file="$1"
+          form_name=$(jq -r ".name" "${file}")
+
+          echo "[INFO] Check if form ${form_name} already exists using form name"
+          xtrace_off
+          exists_response_code=$(curl_secret header "X-Access-Token: ${TOKEN}" -- --silent --request GET \
+            --write-out "%{http_code}" --output /dev/null \
+            "${FORM_PROVIDER_URL}/${form_name}")
+          xtrace_restore
+
+          if [[ "${exists_response_code}" -eq 200 ]]; then
+            echo "[INFO] The form ${form_name} exists. Required action is update"
+            update_form "${file}" "${form_name}"
+          else
+            echo "[INFO] Form ${form_name} does not exist. Required action is create"
+            create_form "${file}"
+          fi
+        }
+
+        function update_form() {
+          local file form_name
+          file="$1"
+          form_name="$2"
+
+          xtrace_off
+          curl_secret header "X-Access-Token: ${TOKEN}" -- \
+            --silent --request PUT --header "Content-Type: application/json; charset=utf-8" \
+            --data @"${file}" \
+            "${FORM_PROVIDER_URL}/${form_name}"
+          xtrace_restore
+        }
+
+        function create_form() {
+          local file
+          file="$1"
+
+          xtrace_off
+          curl_secret header "X-Access-Token: ${TOKEN}" -- \
+            --silent --request POST --header "Content-Type: application/json; charset=utf-8" \
+            --data @"${file}" \
+            "${FORM_PROVIDER_URL}"
+          xtrace_restore
+        }
+
+        function delete_form() {
+          local form_name response_code
+          form_name="$1"
+
+          echo "[INFO] Deleting form ${form_name}"
+          xtrace_off
+          response_code=$(curl_secret header "X-Access-Token: ${TOKEN}" -- --silent \
+            --request DELETE \
+            --write-out "%{http_code}" \
+            --output /dev/null \
+            "${FORM_PROVIDER_URL}/${form_name}")
+          xtrace_restore
+
+          if [[ "${response_code}" -eq 204 || "${response_code}" -eq 404 ]]; then
+            echo "[INFO] Form ${form_name} successfully deleted"
+          else
+            echo "[ERROR] Failed to delete form ${form_name}. HTTP: ${response_code}"
+            exit 1
+          fi
+        }
+
+        function cleanup_forms() {
+          local form_name
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+          xtrace_off
+          TOKEN=$(get_keycloak_client_access_token)
+          xtrace_restore
+
+          while IFS= read -r form_name; do
+            [[ -n "${form_name}" ]] || continue
+            delete_form "${form_name}"
+          done < <(get_all_form_names)
+
+          popd >/dev/null || exit 1
+        }
+
+        function process_forms() {
+          ensure_registry_regulations_repository
+          if [[ "${ACTION}" == "deploy" ]]; then
+            is_stage_state_changed
+            if [[ -n "${CHANGED_FILES[*]}" || -n "${DELETED_FILES[*]}" ]]; then
+              xtrace_off
+              TOKEN=$(get_keycloak_client_access_token)
+              xtrace_restore
+
+              for file in "${CHANGED_FILES[@]}"; do
+                deploy_form "${file}"
+              done
+              for form_name in "${DELETED_FILES[@]}"; do
+                delete_form "${form_name}"
+              done
+              save_stage_state
+            else
+              echo "[INFO] Skipping stage ${STAGE_NAME} due to no changes"
+            fi
+          elif [[ "${ACTION}" == "cleanup" ]]; then
+            cleanup_forms
+          fi
+        }
+
+        function main() {
+          process_forms
+        }
+
+        main "$@"
+{{- end }}

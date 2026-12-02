@@ -1,0 +1,253 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: process-keycloak-roles
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to process keycloak roles.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to process keycloak roles.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: action
+      description: deploy or cleanup.
+      type: string
+      default: "deploy"
+    - name: pipeline_run_name
+      type: string
+  steps:
+    - name: process-keycloak-roles
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: ACTION
+          value: $(params.action)
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: PIPELINE_RUN_NAME
+          value: $(params.pipeline_run_name)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        ACTION="${ACTION:-deploy}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        STAGE_FOLDER_NAME="roles"
+        STAGE_NAME="process-keycloak-roles"
+
+        declare CLI_OPT STAGE_STATE_CHANGED
+        readonly NAMESPACE STAGE_FOLDER_NAME STAGE_NAME REGISTRY_REGULATION_REPOSITORY_NAME \
+          ACTION
+
+        SYSTEM_REALM_ROLE_NAMES=(
+        {{- range $n := (.Values.keycloak.systemRealmRoleNames | default list) }}
+          {{ $n | quote }}
+        {{- end }}
+        )
+
+        function filter_system_realm_role_names() {
+          local out="$1"
+          local r
+          if [[ ${#SYSTEM_REALM_ROLE_NAMES[@]} -eq 0 ]]; then
+            printf '%s\n' "${out}"
+            return
+          fi
+          for r in "${SYSTEM_REALM_ROLE_NAMES[@]}"; do
+            out=$(yq "del(.roles[] | select(.name == \"${r}\"))" <<< "${out}")
+          done
+          printf '%s\n' "${out}"
+        }
+
+        function ensure_registry_regulations_repository() {
+          if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
+            echo "[ERROR] Expected cloned repository ${REGISTRY_REGULATION_REPOSITORY_NAME} in workspace; run clone-registry-regulations first" >&2
+            exit 1
+          fi
+        }
+
+        function is_stage_state_changed() {
+          CLI_OPT="--file=$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/${STAGE_FOLDER_NAME}"
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function save_stage_state() {
+          CLI_OPT="--file=$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/${STAGE_FOLDER_NAME}"
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        function delete_keycloak_realm_role_batch() {
+          echo "[INFO] Deleting ${keycloak_realm_role_batch} KeycloakRealmRoleBatch resource..."
+          kubectl delete keycloakrealmrolebatch.v1.edp.epam.com \
+            "${keycloak_realm_role_batch}" --ignore-not-found --force
+        }
+
+        function delete_keycloak_realm_roles_configmap() {
+          echo "[INFO] Deleting ${keycloak_realm_role_batch}-roles configmap..."
+          kubectl delete configmap "${keycloak_realm_role_batch}-roles" \
+            --ignore-not-found --force
+        }
+
+        function create_keycloak_realm_role_batch() {
+          local keycloak_realm resource_info resource_version_line
+          if [[ "${keycloak_realm_role_batch}" == "mygov-biz" || "${keycloak_realm_role_batch}" == "officer" ]]; then
+            keycloak_realm="${keycloak_realm_role_batch}-portal"
+          else
+            keycloak_realm="${keycloak_realm_role_batch}"
+          fi
+
+          keycloak_roles=$(printf '%s\n' "${keycloak_roles}" | sed '/./s/^/  /')
+
+          resource_info=$(kubectl get KeycloakRealmRoleBatch "${keycloak_realm_role_batch}" -n "${NAMESPACE}" --ignore-not-found -o jsonpath='{.metadata.resourceVersion}')
+          resource_version_line=""
+          if [[ -n "${resource_info}" ]]; then
+            resource_version_line="  resourceVersion: \"${resource_info}\""
+          fi
+
+          cat <<EOF | kubectl apply -f -
+        apiVersion: v1.edp.epam.com/v1
+        kind: KeycloakRealmRoleBatch
+        metadata:
+          name: ${keycloak_realm_role_batch}
+          namespace: ${NAMESPACE}
+        ${resource_version_line}
+        spec:
+          realmRef:
+            name: ${keycloak_realm}
+            kind: KeycloakRealm
+        ${keycloak_roles}
+        EOF
+        }
+
+        function update_keycloak_realm_roles_configmap() {
+          keycloak_roles=$(printf '%s\n' "${keycloak_roles}" | sed '/./s/^/      /')
+          cat <<EOF | kubectl apply -f -
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: ${keycloak_realm_role_batch}-roles
+          namespace: ${NAMESPACE}
+        data:
+          ${keycloak_realm_role_batch}-roles.yml: |-
+            registry-regulation:
+              ${keycloak_realm_role_batch}:
+          ${keycloak_roles}
+        EOF
+          kubectl annotate configmap "${keycloak_realm_role_batch}-roles" kubectl.kubernetes.io/last-applied-configuration-
+        }
+
+        function process_keycloak_role_files() {
+          local files_with_keycloak_roles file_name keycloak_realm_role_batch \
+            keycloak_roles file_extension
+          shopt -s nullglob
+          files_with_keycloak_roles=("${STAGE_FOLDER_NAME}"/*.*)
+
+          if [[ ${#files_with_keycloak_roles[@]} -eq 0 ]]; then
+            echo "[INFO] No yaml files found in the ${STAGE_FOLDER_NAME} directory"
+          else
+            for file_name in "${files_with_keycloak_roles[@]}"; do
+              file_extension="${file_name##*.}"
+
+              if [[ "${file_extension}" == "yml" || "${file_extension}" == "yaml" ]]; then
+                if [[ -s "${file_name}" ]]; then
+                  file_name=$(basename -- "${file_name}")
+                  keycloak_realm_role_batch="${file_name%.*}"
+                  keycloak_roles=$(yq '.' "${STAGE_FOLDER_NAME}/${file_name}")
+                  if [[ -n "${keycloak_roles}" ]]; then
+                    update_keycloak_realm_roles_configmap keycloak_realm_role_batch keycloak_roles
+                    keycloak_roles=$(filter_system_realm_role_names "${keycloak_roles}")
+                    create_keycloak_realm_role_batch keycloak_realm_role_batch keycloak_roles
+                  else
+                    delete_keycloak_realm_role_batch keycloak_realm_role_batch
+                    delete_keycloak_realm_roles_configmap keycloak_realm_role_batch
+                  fi
+                else
+                  echo "[INFO] Skip roles creation ${file_name} file is empty"
+                fi
+              fi
+            done
+          fi
+        }
+
+        function cleanup_keycloak_roles() {
+          local files_with_keycloak_roles file_name keycloak_realm_role_batch file_extension
+          shopt -s nullglob
+          files_with_keycloak_roles=("${STAGE_FOLDER_NAME}"/*.*)
+
+          if [[ ${#files_with_keycloak_roles[@]} -eq 0 ]]; then
+            echo "[INFO] No yaml files found in the ${STAGE_FOLDER_NAME} directory"
+          else
+            for file_name in "${files_with_keycloak_roles[@]}"; do
+              file_extension="${file_name##*.}"
+
+              if [[ "${file_extension}" == "yml" || "${file_extension}" == "yaml" ]]; then
+                file_name=$(basename -- "${file_name}")
+                keycloak_realm_role_batch="${file_name%.*}"
+                delete_keycloak_realm_role_batch keycloak_realm_role_batch
+                kubectl patch configmap "${keycloak_realm_role_batch}-roles" \
+                  -n "${NAMESPACE}" \
+                  --type=merge \
+                  -p '{"data": {"'"${keycloak_realm_role_batch}"'-roles.yml": ""}}'
+              fi
+            done
+          fi
+        }
+
+        function process_keycloak_roles() {
+          ensure_registry_regulations_repository
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+
+          if [[ "${ACTION}" == "deploy" ]]; then
+            echo "[INFO] Looking for the latest changes in ${STAGE_FOLDER_NAME} directory..."
+            if [[ "$(is_stage_state_changed)" == "true" ]]; then
+              process_keycloak_role_files
+              kubectl patch configmap "workspace-${PIPELINE_RUN_NAME}" --type merge -p "{\"data\": {\"bpmsConfigMapsChanged\":\"true\"}}"
+              save_stage_state
+            elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+              echo "[INFO] Skipping ${STAGE_NAME} stage due to no changes"
+            else
+              echo "[ERROR] Filed to retrieve ${STAGE_NAME} stage status" >&2
+              exit 1
+            fi
+          elif [[ "${ACTION}" == "cleanup" ]]; then
+            cleanup_keycloak_roles
+          fi
+
+          popd >/dev/null || exit 1
+        }
+
+        function main() {
+          process_keycloak_roles
+        }
+
+        main "$@"
+{{- end }}

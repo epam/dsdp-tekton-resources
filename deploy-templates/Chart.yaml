@@ -22,8 +22,8 @@ version: 0.1.0
 # follow Semantic Versioning. They should reflect the version the application is using.
 appVersion: 1.16.0
 
-home: https://gitbud.epam.com/mdtu-ddm/devops/tekton-resources
+home: https://github.com/epam/dsdp-tekton-resources
 sources:
-  - https://gitbud.epam.com/mdtu-ddm/devops/tekton-resources
+  - https://github.com/epam/dsdp-tekton-resources
 maintainers:
-  - name: PST Team
+  - name: DEV Team

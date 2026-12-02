@@ -1,0 +1,255 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: strapi-import
+spec:
+  description: >
+    Downloads an artifact from the source cluster's MinIO bucket, verifies its
+    checksum, validates the manifest (confirms this cluster is an authorised
+    target), and runs `strapi import` inside this cluster's own Strapi pod.
+    Touches only this cluster's own namespace -- never a remote cluster.
+
+    When all three s3_* params are provided the task downloads from the
+    caller-supplied bucket instead of the default source cluster bucket.
+    Credentials are resolved at runtime from the named Secret and are never
+    written to disk.
+
+    Cosign signature verification is disabled until strapi-migration-cosign-
+    public-key secret is provisioned (see commented verify-signature step).
+
+    source_namespace is the Helm release namespace of the source cluster --
+    needed to reconstruct the bucket name
+    (<source_cluster>-<source_namespace>-strapi-migration-artifacts) that was
+    created by the export pipeline on that cluster.
+  params:
+    - name: target_namespace
+      type: string
+      default: {{ .Release.Namespace | quote }}
+    - name: source_cluster
+      type: string
+    - name: source_namespace
+      type: string
+      description: "Helm release namespace of the source cluster (used to compute source bucket name)"
+    - name: migration_id
+      type: string
+    - name: strapi_container
+      type: string
+      default: "strapi-cms"
+    - name: s3_url
+      type: string
+      default: ""
+      description: "Custom S3 endpoint URL. All three s3_* params must be provided to activate a custom bucket."
+    - name: s3_bucket
+      type: string
+      default: ""
+      description: "Custom S3 bucket name. All three s3_* params must be provided to activate a custom bucket."
+    - name: s3_secret_name
+      type: string
+      default: ""
+      description: "Kubernetes Secret with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY for the custom bucket."
+  workspaces:
+    - name: source
+  steps:
+    - name: download-artifact
+      image: {{ include "pipeline.agent.alpine" . }}
+      env:
+        - name: DEFAULT_MINIO_URL
+          value: {{ .Values.s3.minioUrl | quote }}
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: strapi-migration-artifacts-reader
+              key: AWS_ACCESS_KEY_ID
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: strapi-migration-artifacts-reader
+              key: AWS_SECRET_ACCESS_KEY
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        S3_SET=0
+        [[ -n "$(params.s3_url)" ]]         && S3_SET=$(( S3_SET + 1 )) || true
+        [[ -n "$(params.s3_bucket)" ]]      && S3_SET=$(( S3_SET + 1 )) || true
+        [[ -n "$(params.s3_secret_name)" ]] && S3_SET=$(( S3_SET + 1 )) || true
+        if [[ $S3_SET -gt 0 && $S3_SET -lt 3 ]]; then
+          echo "ERROR: s3_url, s3_bucket, and s3_secret_name must all be provided together or none (got ${S3_SET}/3)"
+          exit 1
+        fi
+        cd $(workspaces.source.path)
+        if [[ $S3_SET -eq 3 ]]; then
+          ENDPOINT="$(params.s3_url)"
+          SOURCE_BUCKET="$(params.s3_bucket)"
+          export AWS_ACCESS_KEY_ID=$(kubectl get secret "$(params.s3_secret_name)" \
+            -o jsonpath='{.data.AWS_ACCESS_KEY_ID}' | base64 -d)
+          export AWS_SECRET_ACCESS_KEY=$(kubectl get secret "$(params.s3_secret_name)" \
+            -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 -d)
+        else
+          ENDPOINT="$DEFAULT_MINIO_URL"
+          SOURCE_BUCKET="$(params.source_cluster)-$(params.source_namespace)-strapi-migration-artifacts"
+        fi
+        aws s3 cp "s3://${SOURCE_BUCKET}/$(params.migration_id)/strapi-export.tar"        . --endpoint-url "$ENDPOINT"
+        aws s3 cp "s3://${SOURCE_BUCKET}/$(params.migration_id)/strapi-export.tar.sha256" . --endpoint-url "$ENDPOINT"
+        aws s3 cp "s3://${SOURCE_BUCKET}/$(params.migration_id)/manifest.json"            . --endpoint-url "$ENDPOINT"
+
+    - name: verify-checksum
+      image: {{ include "pipeline.agent.alpine" . }}
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        cd $(workspaces.source.path)
+        sha256sum -c strapi-export.tar.sha256
+
+    # TODO: uncomment when strapi-migration-cosign-public-key secret is provisioned
+    # - name: verify-signature
+    #   image: "{{ .Values.global.imageRegistry }}/{{ .Values.global.imageSpace }}/cosign:latest"
+    #   env:
+    #     - name: COSIGN_PUBLIC_KEY_PATH
+    #       value: /etc/cosign/cosign.pub
+    #   volumeMounts:
+    #     - name: cosign-public-key
+    #       mountPath: /etc/cosign
+    #       readOnly: true
+    #   script: |
+    #     #!/usr/bin/env bash
+    #     set -euo pipefail
+    #     cd $(workspaces.source.path)
+    #     cosign verify-blob --key "$COSIGN_PUBLIC_KEY_PATH" --signature manifest.json.sig manifest.json
+
+    - name: validate-manifest
+      image: {{ include "pipeline.agent.alpine" . }}
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        cd $(workspaces.source.path)
+        MANIFEST_SOURCE=$(jq -r .source_cluster manifest.json)
+        if [ "$MANIFEST_SOURCE" != "$(params.source_cluster)" ]; then
+          echo "ERROR: manifest source_cluster ($MANIFEST_SOURCE) does not match declared source ($(params.source_cluster))"
+          exit 1
+        fi
+        THIS_CLUSTER={{ .Values.clusterName | quote }}
+        if ! jq -e --arg c "$THIS_CLUSTER" '(.target_cluster // []) | contains([$c])' manifest.json > /dev/null; then
+          echo "ERROR: this cluster ($THIS_CLUSTER) is not listed in manifest target_cluster -- refusing import"
+          exit 1
+        fi
+        echo "Manifest validated: source=$MANIFEST_SOURCE target_cluster includes $THIS_CLUSTER"
+
+    - name: resolve-target-pod
+      image: {{ include "pipeline.agent.alpine" . }}
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        POD=$(kubectl -n "$(params.target_namespace)" get pods \
+          -l app.kubernetes.io/name=strapi-cms \
+          -o jsonpath='{.items[0].metadata.name}')
+        [ -z "$POD" ] && { echo "No Strapi pod found in $(params.target_namespace)"; exit 1; }
+        printf '%s' "$POD" > $(workspaces.source.path)/target-pod-name.txt
+
+    - name: rewrite-archive-urls
+      image: {{ include "pipeline.agent.alpine" . }}
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        cd $(workspaces.source.path)
+        TARGET_POD=$(cat target-pod-name.txt)
+
+        TARGET_ORIGIN=$(kubectl -n "$(params.target_namespace)" exec "$TARGET_POD" \
+          -c "$(params.strapi_container)" -- \
+          sh -c 'echo "$S3_PUBLIC_BASE_URL"' | tr -d '\r\n' | grep -oE '^https?://[^/]+' || true)
+
+        if [ -z "$TARGET_ORIGIN" ]; then
+          echo "S3_PUBLIC_BASE_URL not set in Strapi pod — skipping URL rewrite"
+          exit 0
+        fi
+
+        mkdir -p strapi-extract
+        tar xf strapi-export.tar -C strapi-extract
+
+        # Derive shared base domain from target origin (labels 3+):
+        # This covers ALL source clusters sharing the same base domain in one pass.
+        TARGET_HOST=$(echo "$TARGET_ORIGIN" | sed 's|https\?://||')
+        BASE_DOMAIN=$(echo "$TARGET_HOST" | cut -d. -f3-)
+        BASE_DOMAIN_RE=$(echo "$BASE_DOMAIN" | sed 's/\./\\./g')
+
+        # Find all foreign origins (internal domain, not already target)
+        FOREIGN=$(find strapi-extract -type f \
+          | xargs grep -oh "https\?://[^/\"' )]*\.$BASE_DOMAIN" 2>/dev/null \
+          | grep -oE '^https?://[^/]+' | sort -u | grep -v "^${TARGET_ORIGIN}$" || true)
+
+        if [ -z "$FOREIGN" ]; then
+          echo "All internal URLs already point to $TARGET_ORIGIN — skipping rewrite"
+          rm -rf strapi-extract
+          exit 0
+        fi
+
+        echo "Foreign origins to rewrite:"
+        echo "$FOREIGN" | sed 's/^/  /'
+
+        find strapi-extract -type f \
+          | xargs grep -rl "$BASE_DOMAIN" 2>/dev/null \
+          | xargs sed -i -E "s|https?://[^/]+\.${BASE_DOMAIN_RE}|${TARGET_ORIGIN}|g"
+
+        # Verify no foreign URLs remain
+        REMAINING=$(find strapi-extract -type f \
+          | xargs grep -oh "https\?://[^/\"' )]*\.$BASE_DOMAIN" 2>/dev/null \
+          | grep -oE '^https?://[^/]+' | sort -u | grep -v "^${TARGET_ORIGIN}$" || true)
+        if [ -n "$REMAINING" ]; then
+          echo "ERROR: foreign URLs still present after rewrite, fix content before migrating:"
+          echo "$REMAINING" | sed 's/^/  /'
+          rm -rf strapi-extract
+          exit 1
+        fi
+        echo "All internal URLs successfully rewritten to $TARGET_ORIGIN"
+
+        tar cf strapi-export.tar -C strapi-extract .
+        rm -rf strapi-extract
+        echo "Archive repacked."
+
+    - name: copy-archive-to-pod
+      image: {{ include "pipeline.agent.alpine" . }}
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        TARGET_POD=$(cat $(workspaces.source.path)/target-pod-name.txt)
+        kubectl -n "$(params.target_namespace)" cp --retries=5 -c "$(params.strapi_container)" \
+          "$(workspaces.source.path)/strapi-export.tar" "${TARGET_POD}:/tmp/strapi-import.tar"
+
+    - name: run-strapi-import
+      image: {{ include "pipeline.agent.alpine" . }}
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        TARGET_POD=$(cat $(workspaces.source.path)/target-pod-name.txt)
+        kubectl -n "$(params.target_namespace)" exec "$TARGET_POD" -c "$(params.strapi_container)" -- \
+          sh -c "METRIC_PORT=9001 strapi import -f /tmp/strapi-import.tar --force && rm -f /tmp/strapi-import.tar"
+
+    - name: trigger-search-reindex
+      image: {{ include "pipeline.agent.alpine" . }}
+      env:
+        - name: SEARCH_INDEXER_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: strapi-search-webhook-token
+              key: token
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+
+        # Get search service URL (internal cluster DNS)
+        SEARCH_SERVICE="search-service.$(params.target_namespace).svc.cluster.local:8080"
+
+        # Trigger reindex via webhook
+        echo "Triggering search reindex at $SEARCH_SERVICE..."
+        curl -X POST "http://${SEARCH_SERVICE}/_webhook/reindex-all" \
+          -H "X-Search-Indexer-Token: ${SEARCH_INDEXER_TOKEN}" \
+          -w "\nHTTP Status: %{http_code}\n" \
+          --fail-with-body
+
+        echo "Search reindex triggered successfully."
+
+  # volumes:
+  #   - name: cosign-public-key
+  #     secret:
+  #       secretName: strapi-migration-cosign-public-key
+{{- end }}

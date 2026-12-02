@@ -1,0 +1,239 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") (eq .Values.global.deploymentMode "development") }}
+{{- $secrets := list (dict "name" "db-apps" "secret" .Values.postgres.appSecretName "keys" (list "regOwnerName")) }}
+{{- $sharedSecret := .Values.postgres.integrationSecretName }}
+{{- $registrySecret := include "tekton-resources.postgres.registryIntegrationSecretName" . }}
+{{- $drdpEnabled := .Values.global.drdp.enabled }}
+{{- $certificateEnabled := and .Values.certificate.postgres.enabled (not $drdpEnabled) }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-postgresql-databases
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to cleanup PostgreSQL databases.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to cleanup PostgreSQL databases.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  {{- if .Values.postgres.ssl.enabled }}
+  volumes:
+    - name: db-ssl
+      secret:
+        secretName: {{ if $certificateEnabled }}{{ include "tekton-resources.certificate.postgresSecretName" . | quote }}{{ else }}{{ $sharedSecret | quote }}{{ end }}
+        optional: true
+        defaultMode: {{ $.Values.postgres.ssl.defaultMode }}
+        items:
+        {{- if $certificateEnabled }}
+          - key: ca.crt
+            path: {{ $.Values.postgres.ssl.caFile | default "cacert" | quote }}
+          - key: tls.crt
+            path: {{ $.Values.postgres.ssl.certFile | default "cert" | quote }}
+          - key: tls.key
+            path: {{ $.Values.postgres.ssl.keyFile | default "key_der" | quote }}
+        {{- else }}
+        {{- with .Values.postgres.ssl.volumeItems }}
+        {{- range . }}
+          - key: {{ .key | quote }}
+            path: {{ .path | quote }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+    {{- if and $drdpEnabled (ne $sharedSecret $registrySecret) }}
+    - name: db-ssl-drdp
+      secret:
+        secretName: "{{ $registrySecret }}"
+        optional: true
+        {{- with .Values.postgres.ssl.volumeItems }}
+        defaultMode: 0600
+        items:
+        {{- range . }}
+          - key: {{ .key | quote }}
+            path: {{ .path | quote }}
+        {{- end }}
+        {{- end }}
+    {{- end }}
+  {{- end }}
+  steps:
+    - name: cleanup-postgresql-databases
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      {{- if .Values.postgres.ssl.enabled }}
+      volumeMounts:
+        - name: db-ssl
+          mountPath: "{{ .Values.postgres.ssl.mountPath }}"
+          readOnly: true
+        {{- if and $drdpEnabled (ne $sharedSecret $registrySecret) }}
+        - name: db-ssl-drdp
+          mountPath: "{{ .Values.postgres.ssl.mountPath }}-drdp"
+          readOnly: true
+        {{- end }}
+      {{- end }}
+      env:
+        {{- include "tekton-resources.secretEnv" $secrets | nindent 8 }}
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: DATABASES_PREFIX
+          value: "{{ printf "%s_%s" (.Values.clusterName | replace "-" "_") (.Release.Namespace | replace "-" "_") }}"
+        - name: SHARED_PGHOST
+          valueFrom:
+            secretKeyRef:
+              name: "{{ $sharedSecret }}"
+              key: "address"
+        - name: SHARED_PGPORT
+          valueFrom:
+            secretKeyRef:
+              name: "{{ $sharedSecret }}"
+              key: "port"
+        - name: SHARED_PGUSER
+          valueFrom:
+            secretKeyRef:
+              name: "{{ $sharedSecret }}"
+              key: "username"
+        - name: SHARED_PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: "{{ $sharedSecret }}"
+              key: "password"
+        - name: REGISTRY_PGHOST
+          valueFrom:
+            secretKeyRef:
+              name: "{{ $registrySecret }}"
+              key: "address"
+        - name: REGISTRY_PGPORT
+          valueFrom:
+            secretKeyRef:
+              name: "{{ $registrySecret }}"
+              key: "port"
+        - name: REGISTRY_PGUSER
+          valueFrom:
+            secretKeyRef:
+              name: "{{ $registrySecret }}"
+              key: "username"
+        - name: REGISTRY_PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: "{{ $registrySecret }}"
+              key: "password"
+        - name: POSTGRES_SSL_ENABLED
+          value: {{ .Values.postgres.ssl.enabled | quote }}
+        {{- if .Values.postgres.ssl.enabled }}
+        - name: POSTGRES_SSL_MOUNT
+          value: {{ .Values.postgres.ssl.mountPath | quote }}
+        - name: POSTGRES_SSL_MOUNT_REGISTRY
+          value: {{ if and $drdpEnabled (ne $sharedSecret $registrySecret) }}{{ printf "%s-drdp" .Values.postgres.ssl.mountPath | quote }}{{ else }}{{ .Values.postgres.ssl.mountPath | quote }}{{ end }}
+        - name: POSTGRES_SSLMODE
+          value: {{ .Values.postgres.ssl.sslmode | default "verify-ca" | quote }}
+        - name: POSTGRES_SSL_CA
+          value: {{ .Values.postgres.ssl.caFile | default "ca.crt" | quote }}
+        - name: POSTGRES_SSL_CERT
+          value: {{ .Values.postgres.ssl.certFile | default "client.crt" | quote }}
+        - name: POSTGRES_SSL_KEY
+          value: {{ .Values.postgres.ssl.keyFile | default "client.key" | quote }}
+        {{- end }}
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+        {{- include "bash.xtraceHelpers" . | nindent 8 }}
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        [[ "${LOG_LEVEL}" == "debug" ]] && set -x
+
+        use_postgres_connection() {
+          local host="$1"
+          local port="$2"
+          local user="$3"
+          local password="$4"
+          local ssl_mount="${5:-}"
+
+          export PGHOST="${host}"
+          export PGPORT="${port}"
+          export PGUSER="${user}"
+          export PGPASSWORD="${password}"
+
+          if [[ "${POSTGRES_SSL_ENABLED}" == "true" ]]; then
+            export PGSSLMODE="${POSTGRES_SSLMODE}"
+            export PGSSLROOTCERT="${ssl_mount}/${POSTGRES_SSL_CA}"
+            export PGSSLCERT="${ssl_mount}/${POSTGRES_SSL_CERT}"
+            export PGSSLKEY="${ssl_mount}/${POSTGRES_SSL_KEY}"
+            for f in "${PGSSLROOTCERT}" "${PGSSLCERT}" "${PGSSLKEY}"; do
+              [[ -f "${f}" ]] || { echo "[ERROR] Missing TLS file: ${f}" >&2; exit 1; }
+            done
+          fi
+        }
+
+        db_exists() {
+          local n="$1" o rc
+          set +e
+          o="$(psql -d postgres -v ON_ERROR_STOP=1 -tAc \
+            "SELECT 1 FROM pg_database WHERE datname = '${n}'" 2>&1)"
+          rc=$?
+          set -euo pipefail
+          if [[ "${rc}" -ne 0 ]]; then
+            echo "[ERROR] psql failed (exit ${rc}) checking database '${n}':" >&2
+            echo "${o}" >&2
+            exit 1
+          fi
+          o="$(printf '%s' "${o}" | tr -d '[:space:]')"
+          [[ "${o}" == "1" ]]
+        }
+
+        echo "[INFO] Prefix: ${DATABASES_PREFIX}"
+
+        {{- $p := printf "%s_%s" (.Values.clusterName | replace "-" "_") (.Release.Namespace | replace "-" "_") }}
+        {{- range $name, $cfg := .Values.postgres.databases }}
+        {{- $db := ternary (include "tekton-resources.excerptDatabaseMame" $) (printf "%s_%s" $p $name) (eq $name "excerpt") }}
+        {{- if eq $name "registry" }}
+        xtrace_off
+        use_postgres_connection \
+          "${REGISTRY_PGHOST}" "${REGISTRY_PGPORT}" \
+          "${REGISTRY_PGUSER}" "${REGISTRY_PGPASSWORD}" \
+          "${POSTGRES_SSL_MOUNT_REGISTRY:-}"
+        xtrace_restore
+        {{- else }}
+        xtrace_off
+        use_postgres_connection \
+          "${SHARED_PGHOST}" "${SHARED_PGPORT}" \
+          "${SHARED_PGUSER}" "${SHARED_PGPASSWORD}" \
+          "${POSTGRES_SSL_MOUNT:-}"
+        xtrace_restore
+        {{- end }}
+        if db_exists "{{ $db }}"; then
+          echo "[INFO] {{ $db }}"
+        {{- if eq $name "registry" }}
+          REGISTRY_OWNER_ROLE="$(secret_value DB_APPS_REGOWNERNAME)"
+          echo "[INFO] Dropping registry schema (CASCADE)"
+          psql -v ON_ERROR_STOP=1 -d "{{ $db }}" -c "DROP SCHEMA IF EXISTS registry CASCADE;"
+        {{- range $cfg.schemas }}
+        {{- if ne . "registry" }}
+          echo "{{ include "tekton-resources.postgresql.cleanupTruncateDo" (dict "schema" . "tablesExcluded" $cfg.tablesExcluded) | b64enc }}" | base64 -d | psql -v ON_ERROR_STOP=1 -d "{{ $db }}"
+        {{- end }}
+        {{- end }}
+          echo "[INFO] Cleaning ddm_db_changelog (public)"
+          psql -v ON_ERROR_STOP=1 -d "{{ $db }}" -c "DO \$\$ BEGIN DELETE FROM ddm_db_changelog WHERE author <> 'platform'; EXCEPTION WHEN undefined_table THEN NULL; END \$\$;"
+          echo "[INFO] Recreating registry schema"
+          psql -v ON_ERROR_STOP=1 -d "{{ $db }}" \
+            -c "CREATE SCHEMA IF NOT EXISTS registry AUTHORIZATION \"${REGISTRY_OWNER_ROLE}\";"
+          psql -v ON_ERROR_STOP=1 -d "{{ $db }}" -c "GRANT USAGE ON SCHEMA registry TO PUBLIC;"
+          psql -v ON_ERROR_STOP=1 -d "{{ $db }}" \
+            -c "GRANT ALL ON SCHEMA registry TO \"${REGISTRY_OWNER_ROLE}\";"
+        {{- else }}
+        {{- range $cfg.schemas }}
+          echo "{{ include "tekton-resources.postgresql.cleanupTruncateDo" (dict "schema" . "tablesExcluded" $cfg.tablesExcluded) | b64enc }}" | base64 -d | psql -v ON_ERROR_STOP=1 -d "{{ $db }}"
+        {{- end }}
+        {{- end }}
+        else
+          echo "[WARN] Skip (not found): {{ $db }}"
+        fi
+        {{- end }}
+
+        echo "[INFO] Done"
+{{- end }}

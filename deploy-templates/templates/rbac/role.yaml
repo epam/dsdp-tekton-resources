@@ -1,0 +1,57 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipeline-role
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  {{- if eq .Values.gitServer.provider "gitlab" }}
+  # GitLab tasks get credentials from mounted secret volumes, not the API. The only
+  # secret managed through the API is the stage state kept by registry-regulations-cli
+  # (plan/save: get + createOrReplace) and reset by cleanup-mock-integration (patch)
+  # and recreate-registry-regulations (delete).
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["registry-regulation-state"]
+    verbs: ["get", "update", "patch", "delete"]
+  # "create" cannot be limited by resourceNames; it is needed to recreate
+  # registry-regulation-state after cleanup. It does not allow reading any secret.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  {{- else }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  {{- end }}
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["tekton.dev"]
+    resources: ["pipelineruns"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: ["v1.edp.epam.com"]
+    resources: ["keycloakrealmrolebatches"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["v1.edp.epam.com"]
+    resources: ["keycloakauthflows"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["v1.edp.epam.com"]
+    resources: ["keycloakrealms", "keycloakclients"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["v2.edp.epam.com"]
+    resources: ["codebases", "codebasebranches"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["v2.edp.epam.com"]
+    resources: ["gitservers"]
+    verbs: ["get", "list", "watch"]

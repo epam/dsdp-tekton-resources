@@ -1,0 +1,490 @@
+﻿{{- if eq .Values.gitServer.provider "gitlab" }}
+{{- if eq .Values.global.deploymentMode "development" }}
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: cleanup-registry-regulations
+  annotations:
+    sidecar.istio.io/inject: "true"
+    traffic.sidecar.istio.io/excludeOutboundPorts: "5432,27017,9092,9000"
+spec:
+  description: >-
+    The following pipeline can be used to cleanup of the registry-regulations and its related resources.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to cleanup of the registry-regulations and their related resources.
+  params:
+    - description: info or debug.
+      name: log_level
+      type: string
+      default: "info"
+    - name: recreate_registry_regulations_from_template
+      description: false or true.
+      type: string
+      default: "false"
+  tasks:
+    - name: clone-registry-regulations
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: clone-registry-regulations
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-registry-logos
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "cleanup"
+      runAfter:
+        - clone-registry-regulations
+      taskRef:
+        kind: Task
+        name: process-registry-logos
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-i18n-bundles
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "cleanup"
+      runAfter:
+        - clone-registry-regulations
+      taskRef:
+        kind: Task
+        name: process-i18n-bundles
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-global-vars
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "cleanup"
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+      runAfter:
+        - clone-registry-regulations
+      taskRef:
+        kind: Task
+        name: process-global-vars
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-registry-settings
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "cleanup"
+      runAfter:
+        - clone-registry-regulations
+      taskRef:
+        kind: Task
+        name: process-registry-settings
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-keycloak-roles
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "cleanup"
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+      runAfter:
+        - clone-registry-regulations
+      taskRef:
+        kind: Task
+        name: process-keycloak-roles
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-business-processes
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "cleanup"
+      runAfter:
+        - clone-registry-regulations
+      taskRef:
+        kind: Task
+        name: process-business-processes
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-business-processes-permissions
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "cleanup"
+      runAfter:
+        - process-business-processes
+      taskRef:
+        kind: Task
+        name: process-business-processes-permissions
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-strapi-service-roles
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "cleanup"
+      runAfter:
+        - clone-registry-regulations
+      taskRef:
+        kind: Task
+        name: process-strapi-service-roles
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-forms
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "cleanup"
+      runAfter:
+        - process-business-processes
+      taskRef:
+        kind: Task
+        name: process-forms
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-notification-templates
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "cleanup"
+      runAfter:
+        - clone-registry-regulations
+      taskRef:
+        kind: Task
+        name: process-notification-templates
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-excerpts
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "cleanup"
+      runAfter:
+        - clone-registry-regulations
+      taskRef:
+        kind: Task
+        name: process-excerpts
+      workspaces:
+        - name: source
+          workspace: source
+{{- if .Values.global.drdp.enabled }}
+    - name: process-bp-grouping
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "cleanup"
+      runAfter:
+        - clone-registry-regulations
+      taskRef:
+        kind: Task
+        name: process-bp-grouping
+      workspaces:
+        - name: source
+          workspace: source
+{{- end }}
+    - name: cleanup-pipeline-runs
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+      runAfter:
+        - process-registry-logos
+        - process-i18n-bundles
+        - process-global-vars
+        - process-registry-settings
+        - process-keycloak-roles
+        - process-business-processes-permissions
+        - process-strapi-service-roles
+        - process-forms
+        - process-notification-templates
+        - process-excerpts
+{{- if .Values.global.drdp.enabled }}
+        - process-bp-grouping
+{{- end }}
+      taskRef:
+        kind: Task
+        name: cleanup-pipeline-runs
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-pipeline-locks
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - process-registry-logos
+        - process-i18n-bundles
+        - process-global-vars
+        - process-registry-settings
+        - process-keycloak-roles
+        - process-business-processes-permissions
+        - process-strapi-service-roles
+        - process-forms
+        - process-notification-templates
+        - process-excerpts
+{{- if .Values.global.drdp.enabled }}
+        - process-bp-grouping
+{{- end }}
+      taskRef:
+        kind: Task
+        name: cleanup-pipeline-locks
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-registry-regulation-management-volume
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - process-registry-logos
+        - process-i18n-bundles
+        - process-global-vars
+        - process-registry-settings
+        - process-keycloak-roles
+        - process-business-processes-permissions
+        - process-strapi-service-roles
+        - process-forms
+        - process-notification-templates
+        - process-excerpts
+{{- if .Values.global.drdp.enabled }}
+        - process-bp-grouping
+{{- end }}
+      taskRef:
+        kind: Task
+        name: cleanup-registry-regulation-management-volume
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-s3-buckets
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-s3-buckets
+      runAfter:
+        - process-registry-logos
+        - process-i18n-bundles
+        - process-global-vars
+        - process-registry-settings
+        - process-keycloak-roles
+        - process-business-processes-permissions
+        - process-strapi-service-roles
+        - process-forms
+        - process-notification-templates
+        - process-excerpts
+{{- if .Values.global.drdp.enabled }}
+        - process-bp-grouping
+{{- end }}
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-mongodb-databases
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-mongodb-databases
+      runAfter:
+        - process-registry-logos
+        - process-i18n-bundles
+        - process-global-vars
+        - process-registry-settings
+        - process-keycloak-roles
+        - process-business-processes-permissions
+        - process-strapi-service-roles
+        - process-forms
+        - process-notification-templates
+        - process-excerpts
+{{- if .Values.global.drdp.enabled }}
+        - process-bp-grouping
+{{- end }}
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-kafka-topics
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-kafka-topics
+      runAfter:
+        - process-registry-logos
+        - process-i18n-bundles
+        - process-global-vars
+        - process-registry-settings
+        - process-keycloak-roles
+        - process-business-processes-permissions
+        - process-strapi-service-roles
+        - process-forms
+        - process-notification-templates
+        - process-excerpts
+{{- if .Values.global.drdp.enabled }}
+        - process-bp-grouping
+{{- end }}
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-postgresql-databases
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-postgresql-databases
+      runAfter:
+        - process-registry-logos
+        - process-i18n-bundles
+        - process-global-vars
+        - process-registry-settings
+        - process-keycloak-roles
+        - process-business-processes-permissions
+        - process-strapi-service-roles
+        - process-forms
+        - process-notification-templates
+        - process-excerpts
+{{- if .Values.global.drdp.enabled }}
+        - process-bp-grouping
+{{- end }}
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-registry-configmaps
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-registry-configmaps
+      runAfter:
+        - process-registry-logos
+        - process-i18n-bundles
+        - process-global-vars
+        - process-registry-settings
+        - process-keycloak-roles
+        - process-business-processes-permissions
+        - process-strapi-service-roles
+        - process-forms
+        - process-notification-templates
+        - process-excerpts
+{{- if .Values.global.drdp.enabled }}
+        - process-bp-grouping
+{{- end }}
+      workspaces:
+        - name: source
+          workspace: source
+    - name: rollout-restart-cleanup-deployments
+      params:
+          - name: log_level
+            value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: rollout-restart-cleanup-deployments
+      runAfter:
+        - cleanup-pipeline-runs
+        - cleanup-pipeline-locks
+        - cleanup-registry-regulation-management-volume
+        - cleanup-s3-buckets
+        - cleanup-mongodb-databases
+        - cleanup-kafka-topics
+        - cleanup-postgresql-databases
+        - cleanup-registry-configmaps
+      workspaces:
+        - name: source
+          workspace: source
+{{- if .Values.global.drdp.enabled }}
+    - name: rollout-restart-data-services
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: rollout-restart-data-services
+      runAfter:
+        - cleanup-pipeline-runs
+        - cleanup-pipeline-locks
+        - cleanup-registry-regulation-management-volume
+        - cleanup-s3-buckets
+        - cleanup-mongodb-databases
+        - cleanup-kafka-topics
+        - cleanup-postgresql-databases
+        - cleanup-registry-configmaps
+      workspaces:
+        - name: source
+          workspace: source
+{{- end }}
+    - name: setup-external-task-user
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: setup-external-task-user
+      runAfter:
+        - rollout-restart-cleanup-deployments
+{{- if .Values.global.drdp.enabled }}
+        - rollout-restart-data-services
+{{- end }}
+      workspaces:
+        - name: source
+          workspace: source
+    - name: recreate-registry-regulations
+      runAfter:
+        - rollout-restart-cleanup-deployments
+{{- if .Values.global.drdp.enabled }}
+        - rollout-restart-data-services
+{{- end }}
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: recreate_registry_regulations_from_template
+          value: $(params.recreate_registry_regulations_from_template)
+      taskRef:
+        kind: Task
+        name: recreate-registry-regulations
+      workspaces:
+        - name: source
+          workspace: source
+    - name: cleanup-mock-integration
+      runAfter:
+        - clone-registry-regulations
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-mock-integration
+      workspaces:
+        - name: source
+          workspace: source
+{{- end }}
+{{- end }}

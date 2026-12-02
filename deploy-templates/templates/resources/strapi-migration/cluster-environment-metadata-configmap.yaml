@@ -1,0 +1,14 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+# Read by migration-allowlist-check as an in-cluster identity cross-check
+# against whatever source_env/target_env a Pipeline run was actually
+# triggered with -- NEVER a pipeline input parameter a caller could override.
+
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cluster-environment-metadata
+  namespace: {{ .Release.Namespace }}
+data:
+  environment: {{ .Values.clusterName | quote }}
+{{- end }}

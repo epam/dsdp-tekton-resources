@@ -1,0 +1,120 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") (eq .Values.global.deploymentMode "development") }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-registry-configmaps
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to cleanup registry configmaps.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to cleanup registry configmaps.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: cleanup-registry-configmaps
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        REGISTRY_REGULATION_DIR="$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        STAGE_FOLDER_NAME="i18n"
+        REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME="registry-regulation-i18n-bundle"
+        readonly REGISTRY_REGULATION_REPOSITORY_NAME STAGE_FOLDER_NAME \
+          REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME REGISTRY_REGULATION_DIR
+
+        function ensure_registry_regulations_repository() {
+          if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
+            echo "[ERROR] Expected cloned repository ${REGISTRY_REGULATION_REPOSITORY_NAME} in workspace; run clone-registry-regulations first" >&2
+            exit 1
+          fi
+        }
+
+        function cleanup_registry_settings_configmap() {
+          local registry_settings_configmap_name registry_settings_json_data
+          registry_settings_configmap_name="registry-settings-js"
+          registry_settings_json_data="const REGISTRY_SETTINGS = {};"
+          if kubectl get configmap ${registry_settings_configmap_name} >/dev/null 2>&1; then
+            echo "[INFO] Cleaning up configmap - ${registry_settings_configmap_name}..."
+            kubectl patch configmap "${registry_settings_configmap_name}" --type merge \
+              --patch "{\"data\": {\"registry-settings.js\":\"${registry_settings_json_data}\"}}"
+            echo "[INFO] Configmap ${registry_settings_configmap_name} has been successfully cleaned up"
+          fi
+        }
+
+        function delete_registry_regulation_i18n_bundle_configmap() {
+          kubectl delete configmap \
+            --ignore-not-found \
+            --force \
+            "${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME}"
+        }
+
+        function cleanup_registry_regulation_i18n_bundle_configmap() {
+          if kubectl get configmap ${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME} >/dev/null 2>&1; then
+            echo "[INFO] Cleaning up configmap - ${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME}..."
+            local tmp_i18n_bundle_file i18n_bundle_file_json_data
+            tmp_i18n_bundle_file="tmp-update-i18n-bundles.json"
+            rm -rf "${tmp_i18n_bundle_file}"
+            kubectl get configmap -o json \
+              "${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME}" > "${tmp_i18n_bundle_file}"
+
+            for i18n_bundle_file in "${i18n_bundle_files[@]}"; do
+              i18n_bundle_file=$(basename "${i18n_bundle_file}")
+              i18n_bundle_file_json_data=""
+              echo "[INFO] Cleaning up ${i18n_bundle_file} bundle..."
+              jq --arg data "${i18n_bundle_file_json_data}" '.data["'"${i18n_bundle_file}"'"]=$data' "${tmp_i18n_bundle_file}" > output.json \
+                && mv output.json "${tmp_i18n_bundle_file}"
+              echo "[INFO] ${i18n_bundle_file} bundle has been successfully cleaned up"
+            done
+            kubectl create -f "${tmp_i18n_bundle_file}" || kubectl replace -f "${tmp_i18n_bundle_file}"
+            rm -rf "${tmp_i18n_bundle_file}"
+            echo "[INFO] Configmap ${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME} has been successfully cleaned up"
+          fi
+        }
+
+        function check_for_i18n_bundles() {
+          shopt -s nullglob
+          i18n_bundle_files=("${STAGE_FOLDER_NAME}"/*.json)
+          echo "[INFO] Checking for i18n bundles in the ${STAGE_FOLDER_NAME} directory..."
+          if [[ ${#i18n_bundle_files[@]} -eq 0 ]]; then
+            echo "[INFO] No i18n bundles found in the ${STAGE_FOLDER_NAME} directory"
+            delete_registry_regulation_i18n_bundle_configmap
+          else
+            cleanup_registry_regulation_i18n_bundle_configmap
+          fi
+        }
+
+        function cleanup_registry_configmaps() {
+          ensure_registry_regulations_repository
+          pushd "${REGISTRY_REGULATION_DIR}" >/dev/null || exit 1
+          cleanup_registry_settings_configmap
+          check_for_i18n_bundles
+          popd >/dev/null || exit 1
+        }
+
+        function main() {
+          cleanup_registry_configmaps
+        }
+
+        main "$@"
+{{- end }}

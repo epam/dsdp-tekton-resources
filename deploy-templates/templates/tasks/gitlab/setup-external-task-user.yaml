@@ -1,0 +1,117 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") (eq .Values.global.deploymentMode "development") }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: setup-external-task-user
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    Ensures extended-authorization records exist for the external task Keycloak
+    service account (client credentials token + conditional create via BPMS auth API).
+  workspaces:
+    - name: source
+      description: Workspace for pipeline compatibility.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: setup-external-task-user
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: KEYCLOAK_URL
+          value: {{ printf "%s/auth" (include "keycloak.url" .) }}
+        - name: REALM
+          value: {{ include "keycloak.realm" . }}
+        - name: BPMS_AUTH_URL
+          value: http://bpms:8080/api/authorization
+        - name: CICD_DEPLOYER_CLIENT_NAME
+          value: {{ .Values.keycloak.clients.cicdDeployer.name }}
+        - name: EXTERNAL_TASK_USER_CLIENT_NAME
+          value: {{ .Values.keycloak.clients.externalTaskUser.name }}
+        - name: CICD_DEPLOYER_CLIENT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.keycloak.clients.cicdDeployer.clientSecretName }}
+              key: clientSecret
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+        {{- include "bash.xtraceHelpers" . | nindent 8 }}
+        {{- include "bash.curlSecretHelper" . | nindent 8 }}
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        [[ -n "${EXTERNAL_TASK_USER_CLIENT_NAME}" ]] || {
+          echo "[ERROR] external_task_user_client_name param must be non-empty" >&2
+          exit 1
+        }
+
+        token_endpoint="${KEYCLOAK_URL}/realms/${REALM}/protocol/openid-connect/token"
+
+        xtrace_off
+        token=$(
+          curl_secret data "grant_type=client_credentials&client_id=${CICD_DEPLOYER_CLIENT_NAME}&client_secret=${CICD_DEPLOYER_CLIENT_SECRET}" -- \
+            --silent \
+            --retry 5 \
+            --retry-delay 10 \
+            --retry-max-time 60 \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --request POST \
+            "${token_endpoint}" \
+            | jq -r .access_token
+        )
+        [[ -n "${token}" ]] || {
+          echo "[ERROR] Failed to obtain Keycloak access token" >&2
+          exit 1
+        }
+        xtrace_restore
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        echo "[INFO] Waiting for deployment/bpms (Available) in namespace ${NAMESPACE} before BPMS API calls..."
+        kubectl wait deployment/bpms -n "${NAMESPACE}" --for=condition=Available --timeout=600s
+        sleep 60
+
+        xtrace_off
+        response=$(
+          curl_secret header "X-Access-Token: ${token}" -- \
+            --silent \
+            --retry 5 \
+            --retry-delay 10 \
+            --retry-max-time 60 \
+            --header "Content-Type: application/json" \
+            --request GET \
+            "${BPMS_AUTH_URL}/count?userIdIn=service-account-${EXTERNAL_TASK_USER_CLIENT_NAME}"
+        )
+        xtrace_restore
+
+        count=$(echo "${response}" | sed -E 's/.*"count":([0-9]+).*/\1/')
+
+        if [[ "${count}" -eq 0 ]]; then
+          xtrace_off
+          curl_secret header "X-Access-Token: ${token}" -- \
+            --silent \
+            --retry 5 \
+            --retry-delay 10 \
+            --retry-max-time 60 \
+            --header "Content-Type: application/json" \
+            --data '{"type":1,"permissions":["ALL"],"userId":"service-account-'"${EXTERNAL_TASK_USER_CLIENT_NAME}"'","resourceType":8,"resourceId":"*"}' \
+            --request POST \
+            "${BPMS_AUTH_URL}/create"
+          xtrace_restore
+          echo "[INFO] Created extended authorization for service-account-${EXTERNAL_TASK_USER_CLIENT_NAME}"
+        else
+          echo "[INFO] Authorization already present (count=${count}), skipping create"
+        fi
+{{- end }}

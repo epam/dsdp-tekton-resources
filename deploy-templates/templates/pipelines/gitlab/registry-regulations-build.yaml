@@ -27,6 +27,18 @@ spec:
       workspaces:
         - name: source
           workspace: source
+    - name: clone-registry-regulations
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - check-tekton-queue
+      taskRef:
+        kind: Task
+        name: clone-registry-regulations
+      workspaces:
+        - name: source
+          workspace: source
     - name: create-workspace-configmap
       params:
         - name: log_level
@@ -36,7 +48,7 @@ spec:
         - name: configmap_action
           value: "create"
       runAfter:
-        - check-tekton-queue
+        - clone-registry-regulations
       taskRef:
         kind: Task
         name: workspace-configmap
@@ -48,42 +60,62 @@ spec:
         - name: log_level
           value: $(params.log_level)
       runAfter:
-        - check-tekton-queue
+        - clone-registry-regulations
       taskRef:
         kind: Task
         name: registry-regulations-validation
       workspaces:
         - name: source
           workspace: source
-    - name: update-registry-logos
+{{- if eq .Values.global.deploymentMode "development" }}
+    - name: process-mock-integration
       params:
         - name: log_level
           value: $(params.log_level)
       runAfter:
-        - registry-regulations-validation
+        - clone-registry-regulations
       taskRef:
         kind: Task
-        name: update-registry-logos
+        name: process-mock-integration
       workspaces:
         - name: source
           workspace: source
-    - name: update-i18n-bundles
+{{- end }}
+    - name: process-registry-logos
       params:
         - name: log_level
           value: $(params.log_level)
+        - name: action
+          value: "deploy"
       runAfter:
         - registry-regulations-validation
-        - update-registry-logos
       taskRef:
         kind: Task
-        name: update-i18n-bundles
+        name: process-registry-logos
       workspaces:
         - name: source
           workspace: source
-    - name: upload-global-vars-changes
+    - name: process-i18n-bundles
       params:
         - name: log_level
           value: $(params.log_level)
+        - name: action
+          value: "deploy"
+      runAfter:
+        - registry-regulations-validation
+        - process-registry-logos
+      taskRef:
+        kind: Task
+        name: process-i18n-bundles
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-global-vars
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "deploy"
         - name: pipeline_run_name
           value: $(context.pipelineRun.name)
       runAfter:
@@ -91,26 +123,30 @@ spec:
         - registry-regulations-validation
       taskRef:
         kind: Task
-        name: upload-global-vars-changes
+        name: process-global-vars
       workspaces:
         - name: source
           workspace: source
-    - name: update-registry-settings
+    - name: process-registry-settings
       params:
         - name: log_level
           value: $(params.log_level)
+        - name: action
+          value: "deploy"
       runAfter:
         - registry-regulations-validation
       taskRef:
         kind: Task
-        name: update-registry-settings
+        name: process-registry-settings
       workspaces:
         - name: source
           workspace: source
-    - name: create-keycloak-roles
+    - name: process-keycloak-roles
       params:
         - name: log_level
           value: $(params.log_level)
+        - name: action
+          value: "deploy"
         - name: pipeline_run_name
           value: $(context.pipelineRun.name)
       runAfter:
@@ -118,11 +154,98 @@ spec:
         - registry-regulations-validation
       taskRef:
         kind: Task
-        name: create-keycloak-roles
+        name: process-keycloak-roles
       workspaces:
         - name: source
           workspace: source
-    - name: upload-business-process-changes
+    - name: process-business-processes
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "deploy"
+      runAfter:
+        - registry-regulations-validation
+      taskRef:
+        kind: Task
+        name: process-business-processes
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-business-processes-permissions
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "deploy"
+      runAfter:
+        - registry-regulations-validation
+        - process-business-processes
+      taskRef:
+        kind: Task
+        name: process-business-processes-permissions
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-strapi-service-roles
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "deploy"
+      runAfter:
+        - registry-regulations-validation
+        - process-business-processes-permissions
+      taskRef:
+        kind: Task
+        name: process-strapi-service-roles
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-forms
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "deploy"
+      runAfter:
+        - registry-regulations-validation
+      taskRef:
+        kind: Task
+        name: process-forms
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-excerpts
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "deploy"
+      runAfter:
+        - registry-regulations-validation
+        - process-forms
+      taskRef:
+        kind: Task
+        name: process-excerpts
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-notification-templates
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: action
+          value: "deploy"
+      runAfter:
+        - registry-regulations-validation
+      taskRef:
+        kind: Task
+        name: process-notification-templates
+      workspaces:
+        - name: source
+          workspace: source
+    - name: process-camel-configs
       params:
         - name: log_level
           value: $(params.log_level)
@@ -130,60 +253,26 @@ spec:
         - registry-regulations-validation
       taskRef:
         kind: Task
-        name: upload-business-process-changes
+        name: process-camel-configs
       workspaces:
         - name: source
           workspace: source
-    - name: create-permissions-business-process
+{{- if .Values.global.drdp.enabled }}
+    - name: process-bp-grouping
       params:
         - name: log_level
           value: $(params.log_level)
-      runAfter:
-        - registry-regulations-validation
-        - upload-business-process-changes
-      taskRef:
-        kind: Task
-        name: create-permissions-business-process
-      workspaces:
-        - name: source
-          workspace: source
-    - name: upload-form-changes
-      params:
-        - name: log_level
-          value: $(params.log_level)
+        - name: action
+          value: "deploy"
       runAfter:
         - registry-regulations-validation
       taskRef:
         kind: Task
-        name: upload-form-changes
+        name: process-bp-grouping
       workspaces:
         - name: source
           workspace: source
-    - name: import-excerpts
-      params:
-        - name: log_level
-          value: $(params.log_level)
-      runAfter:
-        - registry-regulations-validation
-        - upload-form-changes
-      taskRef:
-        kind: Task
-        name: import-excerpts
-      workspaces:
-        - name: source
-          workspace: source
-    - name: publish-notification-templates
-      params:
-        - name: log_level
-          value: $(params.log_level)
-      runAfter:
-        - registry-regulations-validation
-      taskRef:
-        kind: Task
-        name: publish-notification-templates
-      workspaces:
-        - name: source
-          workspace: source
+{{- end }}
     - name: bpms-rollout
       params:
         - name: log_level
@@ -191,16 +280,42 @@ spec:
         - name: pipeline_run_name
           value: $(context.pipelineRun.name)
       runAfter:
-        - upload-global-vars-changes
-        - create-keycloak-roles
-        - upload-business-process-changes
-        - create-permissions-business-process
+        - process-global-vars
+        - process-keycloak-roles
+        - process-business-processes
+        - process-business-processes-permissions
       taskRef:
         kind: Task
         name: bpms-rollout
       workspaces:
         - name: source
           workspace: source
+{{- if .Values.global.drdp.enabled }}
+    - name: deploy-data-model
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - bpms-rollout
+      taskRef:
+        kind: Task
+        name: deploy-data-model
+      workspaces:
+        - name: source
+          workspace: source
+    - name: rollout-restart-data-services
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - deploy-data-model
+      taskRef:
+        kind: Task
+        name: rollout-restart-data-services
+      workspaces:
+        - name: source
+          workspace: source
+{{- end }}
   finally:
     - name: delete-workspace-configmap
       params:

@@ -2,13 +2,22 @@ agent:
   alpine:
     image:
       name: tekton-alpine-agent
-      version: 0.1.0-SNAPSHOT.14
+      version: 0.1.0-SNAPSHOT.19
   java:
     image:
       name: tekton-java-agent
-      version: 0.1.0-SNAPSHOT.22
+      version: 0.1.0-SNAPSHOT.47
 
 clusterName: dev
+
+certificate:
+  kafka:
+    enabled: false
+  mongodb:
+    enabled: false
+  postgres:
+    enabled: false
+  issuerName: ""
 
 dashboard:
   affinity: {}
@@ -21,7 +30,8 @@ dashboard:
   image:
     pullPolicy: IfNotPresent
     repository: tektoncd/dashboard/dashboard-9623576a202fe86c8b7d1bc489905f86
-    tag: v0.61.0@sha256:32c8bb482129b42c5b09a29b34140aed53dc3ade1d7e24fef7a194075d1c87c7
+    tag: v0.71.0
+    digest: "sha256:e8d29a97f0e0d0bc525692ab0a872f0c04cd8065806ae05c62757c441f4fcb82"
     pullSecrets:
       - regcred
   ingress:
@@ -30,6 +40,8 @@ dashboard:
     hosts: []
   nameOverride: ""
   nodeSelector: {}
+  pipelinesNamespace: tekton-pipelines
+  triggersNamespace: tekton-pipelines
   rbac:
     create: true
     serviceAccountName:
@@ -44,7 +56,7 @@ dashboard:
   serviceAccount:
     create: true
   tolerations: []
-  version: v0.61.0
+  version: v0.71.0
 
 dataServices:
   - bp-webservice-gateway
@@ -53,12 +65,77 @@ dataServices:
   - registry-soap-api
 
 postgres:
+  databases:
+    audit:
+      schemas:
+        - public
+      tablesExcluded:
+        - ddm_db_changelog
+        - ddm_db_changelog_lock
+    camunda:
+      schemas:
+        - public
+      tablesExcluded:
+        - act_ge_property
+        - act_ge_schema_log
+        - ddm_db_changelog
+        - ddm_db_changelog_lock
+    digital_document:
+      schemas:
+        - public
+    excerpt:
+      schemas:
+        - public
+      tablesExcluded:
+        - ddm_db_changelog
+        - ddm_db_changelog_lock
+    notifications:
+      schemas:
+        - public
+      tablesExcluded:
+        - ddm_db_changelog
+        - ddm_db_changelog_lock
+    process_history:
+      schemas:
+        - public
+      tablesExcluded:
+        - ddm_db_changelog
+        - ddm_db_changelog_lock
+    registry:
+      schemas:
+        - archive
+        - public
+        - registry
+      tablesExcluded:
+        - ddm_db_changelog
+        - ddm_db_changelog_lock
+    settings:
+      schemas:
+        - public
+      tablesExcluded:
+        - ddm_db_changelog
+        - ddm_db_changelog_lock
   ssl:
     enabled: false
-    mountPath: "/etc/db-ssl"
+    mountPath: "/etc/postgresql/certs"
+    sslmode: verify-ca
+    caFile: ca.crt
+    certFile: client.crt
+    keyFile: client.key
+    defaultMode: 0440
+    volumeItems:
+      - key: cacert
+        path: ca.crt
+      - key: cert
+        path: client.crt
+      - key: key
+        path: client.key
   jdbcParams: ""
   appSecretName: postgresql-app-secrets
   integrationSecretName: postgresql-connection-details
+  # Connection secret for registry (and other DRDP) DBs when global.drdp.enabled=true.
+  # Shared platform DBs keep using integrationSecretName.
+  drdpIntegrationSecretName: postgresql-drdp-connection-details
 
 dnsWildcard: example.com
 
@@ -67,6 +144,12 @@ excerptDbName:
 excerptTemplatesBucket:
   name: excerpt-templates
   nameOverride: ""
+
+camelConfigsBucket:
+  name: camel-configs
+  credentialsSecret: camel-configs
+  # -- Deployment restarted after route sync so that it reloads its routes.
+  gatewayDeployment: integration-outbound-gateway
 
 extensions: []
 
@@ -142,6 +225,8 @@ gitServer:
 global:
   clusterVersion: "4.10.0"
   deploymentMode: development
+  drdp:
+    enabled: false
   gitProviders:
     - gerrit
     - gitlab
@@ -154,15 +239,62 @@ global:
     cleanupVersionCandidateDBsCronSchedule: ""
 
 keycloak:
+  clients:
+    cicdDeployer:
+      name: cicd-deployer
+      clientSecretName: keycloak-client-cicd-deployer-realm-admin-secret
+    externalTaskUser:
+      name: external-task-user
+      clientSecretName: keycloak-client-external-task-user-realm-admin-secret
   host: keycloak.example.com
   realm: admin
+  systemRealmRoleNames:
+    - business-user
+    - business-user-has-stamp
+    - citizen
+    - natural-person
+
+mongodb:
+  integrationSecretName: mongodb-connection-details
+  image:
+    repository: mongo
+    tag: "8.2.3"
+  ssl:
+    enabled: false
+    mountPath: "/etc/mongodb/certs"
+    caFile: ca.crt
+    certFile: client.crt
+    keyFile: client.key
+    volumeItems:
+      - key: cacert
+        path: ca.crt
+      - key: cert
+        path: client.crt
+      - key: key
+        path: client.key
 
 pipelines:
   cleanup:
     failedJobsHistoryLimit: 1
     numPipelineRunsToKeep: 3
     successfulJobsHistoryLimit: 1
+    rolloutRestartDeployments:
+      - application-external-context-service
+      - bpms
+      - business-process-administration-portal
+      - ddm-notification-service
+      - integration-task-dispatcher
+      - integration-outbound-gateway
+      - excerpt-service-api
+      - form-schema-provider
+      - process-history-service-persistence
+      - registry-regulation-management
+      - user-settings-service-api
   cleanup-version-candidates-data:
+    failedJobsHistoryLimit: 1
+    numPipelineRunsToKeep: 3
+    successfulJobsHistoryLimit: 1
+  cleanup-strapi:
     failedJobsHistoryLimit: 1
     numPipelineRunsToKeep: 3
     successfulJobsHistoryLimit: 1
@@ -179,14 +311,37 @@ pipelines:
     numPipelineRunsToKeep: 3
     successfulJobsHistoryLimit: 1
 
+strapi:
+  postgres:
+    database: strapi
+  s3:
+    bucket: media-uploads
+    credentialsSecret: media-uploads
+
+sentinel:
+  host: redis.example.com
+  port: 26380
+
 s3:
-  host: s3.example.com
-  port: "80"
-  tls: false
-  caSecret:
-    name: ""
-    key: cacert
-    mountPath: /etc/x509/s3
+  buckets:
+    - camel-configs
+    - datafactory-ceph-bucket
+    - excerpt-signature-bucket
+    - file-ceph-bucket
+    - file-excerpt-bucket
+    - excerpt-templates
+    - lowcode-file-storage
+    - response-ceph-bucket
+    - user-import
+    - user-import-archive
+  bucketOverrides: {}
+  minioUrl: "https://s3.example.com"
+  certificateAuthority:
+    private: false
+    secret:
+      name: "minio-certificates"
+      key: cacert
+      mountPath: /etc/x509/s3
 
 serviceMonitor:
   enabled: false
@@ -194,3 +349,20 @@ serviceMonitor:
   jobLabel: app
   namespace: monitoring
   scrapePath: /actuator/prometheus-text
+
+networkPolicy:
+  enabled: true
+  extraIngressFrom: []
+
+kafka:
+  image:
+    repository: apache/kafka
+    tag: 3.9.0
+  integrationSecretName: "kafka-tls-jks"
+  ssl:
+    mountPath: "/etc/kafka/certs"
+    volumeItems:
+      - key: keystore.jks
+        path: keystore.jks
+      - key: truststore.jks
+        path: truststore.jks

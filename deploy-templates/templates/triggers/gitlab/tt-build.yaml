@@ -21,6 +21,8 @@ spec:
         generateName: $(tt.params.gitrepositoryname)-build-
         annotations:
           argocd.argoproj.io/compare-options: IgnoreExtraneous
+          sidecar.istio.io/inject: "true"
+          traffic.sidecar.istio.io/excludeOutboundPorts: "5432,27017,9092,9000"
       spec:
         taskRunTemplate:
           serviceAccountName: pipeline
@@ -38,6 +40,12 @@ spec:
         timeouts:
           pipeline: 24h0m0s
         workspaces:
-          - emptyDir: {}
-            name: source
+          - name: source
+            volumeClaimTemplate:
+              spec:
+                accessModes:
+                  - ReadWriteOnce
+                resources:
+                  requests:
+                    storage: 1Gi
 {{- end }}

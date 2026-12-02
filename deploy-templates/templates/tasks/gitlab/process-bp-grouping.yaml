@@ -1,0 +1,140 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") .Values.global.drdp.enabled }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: process-bp-grouping
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to process bp-grouping.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to process bp-grouping.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: action
+      description: deploy or cleanup.
+      type: string
+      default: "deploy"
+  steps:
+    - name: process-bp-grouping
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: ACTION
+          value: $(params.action)
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        ACTION="${ACTION:-deploy}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        STAGE_FOLDER_NAME="bp-grouping"
+        STAGE_NAME="process-bp-grouping"
+        BP_GROUPING_FILE_PATH="${STAGE_FOLDER_NAME}/bp-grouping.yml"
+        CLI_OPT="--file=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}"
+        REGISTRY_REGULATION_DIR="$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+
+        declare STAGE_STATE_CHANGED
+        readonly NAMESPACE REGISTRY_REGULATIONS_CLI_JAR REGISTRY_REGULATION_REPOSITORY_NAME \
+          STAGE_FOLDER_NAME STAGE_NAME BP_GROUPING_FILE_PATH CLI_OPT REGISTRY_REGULATION_DIR ACTION
+
+        function ensure_registry_regulations_repository() {
+          if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
+            echo "[ERROR] Expected cloned repository ${REGISTRY_REGULATION_REPOSITORY_NAME} in workspace; run clone-registry-regulations first" >&2
+            exit 1
+          fi
+        }
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        function update_bp_grouping_configmap() {
+          local bp_grouping_configmap_name bp_grouping_configmap_yml_content
+          bp_grouping_configmap_name="bp-grouping"
+
+          echo "[INFO] Updating ${bp_grouping_configmap_name} configmap"
+          bp_grouping_configmap_yml_content=$(printf 'bp-grouping:\n%s' "$(sed 's/^/  /' "${BP_GROUPING_FILE_PATH}")")
+
+          kubectl patch configmap "${bp_grouping_configmap_name}" --type merge \
+            --patch "$(jq -nc --arg content "${bp_grouping_configmap_yml_content}" '{"data": {"bp-grouping.yml": $content}}')"
+
+          echo "The ${bp_grouping_configmap_name} configmap have been successfully updated"
+        }
+
+        function cleanup_bp_grouping_configmap() {
+          local bp_grouping_configmap_name
+          bp_grouping_configmap_name="bp-grouping"
+
+          if kubectl get configmap "${bp_grouping_configmap_name}" >/dev/null 2>&1; then
+            echo "[INFO] Cleaning up configmap - ${bp_grouping_configmap_name}..."
+            kubectl patch configmap "${bp_grouping_configmap_name}" --type merge \
+              --patch '{"data": {"bp-grouping.yml": "bp-grouping: {}"}}'
+            echo "[INFO] Configmap ${bp_grouping_configmap_name} has been successfully cleaned up"
+          fi
+        }
+
+        function process_bp_grouping() {
+          if [[ "${ACTION}" == "deploy" ]]; then
+            ensure_registry_regulations_repository
+            pushd "${REGISTRY_REGULATION_DIR}" >/dev/null || exit 1
+
+            echo "[INFO] Looking for the latest changes in ${STAGE_FOLDER_NAME} directory..."
+            if [[ "$(is_stage_state_changed)" == "true" ]]; then
+              if [[ -f "${BP_GROUPING_FILE_PATH}" ]]; then
+                update_bp_grouping_configmap
+              fi
+              save_stage_state
+            elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+              echo "[INFO] Skipping ${STAGE_NAME} stage due to no changes"
+            else
+              echo "[ERROR] Failed to retrieve ${STAGE_NAME} stage status" >&2
+              exit 1
+            fi
+
+            popd >/dev/null || exit 1
+          elif [[ "${ACTION}" == "cleanup" ]]; then
+            cleanup_bp_grouping_configmap
+          fi
+        }
+
+        function main() {
+          process_bp_grouping
+        }
+
+        main "$@"
+{{- end }}

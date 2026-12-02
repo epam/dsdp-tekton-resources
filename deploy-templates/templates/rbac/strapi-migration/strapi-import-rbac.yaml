@@ -1,0 +1,60 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+# Mirror of strapi-export-rbac.yaml, same namespace scope. Deliberately a
+# SEPARATE ServiceAccount from strapi-export-sa -- never shared -- so a human
+# selecting the wrong one in the Dashboard at least stays within "this
+# namespace's own pods", not "read the source AND write the target" at once.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: strapi-import-sa
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: strapi-import-pod-exec
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get"]
+    resourceNames:
+      - migration-envs-allowlist
+      - cluster-environment-metadata
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+    resourceNames:
+      - external-access-s3-strapi-content-migration
+      - strapi-migration-artifacts-reader
+      - strapi-search-webhook-token
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: strapi-import-pod-exec-binding
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: strapi-import-sa
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: strapi-import-pod-exec
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

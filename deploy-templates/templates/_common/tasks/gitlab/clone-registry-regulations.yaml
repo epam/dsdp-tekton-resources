@@ -1,0 +1,79 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+{{- $secrets := list (dict "name" "gitlab-token" "secret" "$(params.gitlab_token_secret)" "keys" (list "token")) }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: clone-registry-regulations
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    Clone the registry-regulations Git repository into the shared workspace (GitLab HTTPS).
+  workspaces:
+    - name: source
+      description: Workspace where the repository is cloned.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: repository_name
+      description: Codebase resource name and target directory for the clone.
+      type: string
+      default: "registry-regulations"
+    - name: gitlab_token_secret
+      description: Secret name holding the GitLab token (key token).
+      type: string
+      default: "ci-gitlab"
+  steps:
+    - name: clone-registry-regulations
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        {{- include "tekton-resources.secretEnv" $secrets | nindent 8 }}
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: REPOSITORY_NAME
+          value: $(params.repository_name)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+        {{- include "bash.xtraceHelpers" . | nindent 8 }}
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        REGISTRY_REGULATION_REPOSITORY_NAME="${REPOSITORY_NAME}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        readonly REGISTRY_REGULATION_REPOSITORY_NAME
+
+        gitserver_name=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
+          -o jsonpath='{.spec.gitServer}')
+        gitserver_user=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitUser}')
+        gitlab_host=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitHost}')
+        registry_regulations_url_path=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
+          -o jsonpath='{.spec.gitUrlPath}')
+
+        echo "[INFO] Refreshing clone of ${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        xtrace_off
+        GIT_CLONE_TOKEN=$(secret_value GITLAB_TOKEN_TOKEN)
+        export GIT_CLONE_TOKEN
+        xtrace_restore
+        export GIT_CLONE_USER="${gitserver_user}"
+        # The token reaches git through an inline credential helper that reads it from
+        # the environment: it is never part of the URL, git's command line, .git/config
+        # or git's error messages. The empty helper first disables any configured helper
+        # (e.g. store) so the token is not persisted.
+        git \
+          -c credential.helper= \
+          -c credential.helper='!f() { test "$1" = get || return 0; echo "username=${GIT_CLONE_USER}"; echo "password=${GIT_CLONE_TOKEN}"; }; f' \
+          clone "https://${gitlab_host}${registry_regulations_url_path}.git" \
+          "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        unset GIT_CLONE_TOKEN GIT_CLONE_USER
+        echo "[INFO] Clone completed at ${PWD}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+{{- end }}

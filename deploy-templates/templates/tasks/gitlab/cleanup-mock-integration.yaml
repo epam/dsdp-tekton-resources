@@ -1,0 +1,106 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+{{- if eq .Values.global.deploymentMode "development" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-mock-integration
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    Removes all WireMock stub mappings and resets the process-mock-integration
+    stage state. Runs only in development mode during registry cleanup.
+  workspaces:
+    - name: source
+      description: >-
+        The workspace containing the cloned registry-regulations repository.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: cleanup-mock-integration
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        WIREMOCK_INTEGRATIONS_DIR_NAME="mock-integrations"
+        WIREMOCK_INTEGRATIONS_DIR="${REGISTRY_REGULATION_REPOSITORY_NAME}/${WIREMOCK_INTEGRATIONS_DIR_NAME}"
+        STAGE_NAME="process-mock-integration"
+        CLI_OPT="--file=$(pwd)/${WIREMOCK_INTEGRATIONS_DIR}"
+        WIREMOCK_URL_MAPPINGS="http://wiremock:9021/__admin/mappings"
+        REGULATION_STATE_SECRET="registry-regulation-state"
+
+        declare WIREMOCK_RESPONSE_CODE
+        readonly NAMESPACE REGISTRY_REGULATIONS_CLI_JAR REGISTRY_REGULATION_REPOSITORY_NAME \
+          WIREMOCK_INTEGRATIONS_DIR_NAME WIREMOCK_INTEGRATIONS_DIR \
+          STAGE_NAME CLI_OPT WIREMOCK_URL_MAPPINGS REGULATION_STATE_SECRET
+
+        function delete_mappings() {
+          echo "[INFO] Deleting all WireMock mappings..."
+          WIREMOCK_RESPONSE_CODE=$(
+            curl --write-out "%{http_code}" \
+              --output /dev/null \
+              --silent --request DELETE \
+              "${WIREMOCK_URL_MAPPINGS}"
+          )
+          if [[ ${WIREMOCK_RESPONSE_CODE} -eq 200 ]]; then
+            echo "[INFO] WireMock mappings have been successfully deleted"
+          else
+            echo "[ERROR] Failed to delete WireMock mappings (HTTP ${WIREMOCK_RESPONSE_CODE})" >&2
+            exit 1
+          fi
+        }
+
+        function save_mappings() {
+          echo "[INFO] Persisting empty mappings to storage..."
+          WIREMOCK_RESPONSE_CODE=$(
+            curl --write-out "%{http_code}" \
+              --output /dev/null \
+              --silent --request POST \
+              "${WIREMOCK_URL_MAPPINGS}/save"
+          )
+          if [[ ${WIREMOCK_RESPONSE_CODE} -eq 200 ]]; then
+            echo "[INFO] WireMock mappings saved"
+          else
+            echo "[ERROR] Failed to save WireMock mappings (HTTP ${WIREMOCK_RESPONSE_CODE})" >&2
+            exit 1
+          fi
+        }
+
+        function reset_stage_state() {
+          echo "[INFO] Resetting ${STAGE_NAME} stage state..."
+          kubectl patch secret "${REGULATION_STATE_SECRET}" \
+            -n "${NAMESPACE}" \
+            --type=json \
+            -p="[{\"op\":\"remove\",\"path\":\"/data/${STAGE_NAME}\"}]" \
+            2>/dev/null || true
+          echo "[INFO] Stage state reset — next build will re-import all stubs"
+        }
+
+        function main() {
+          delete_mappings
+          save_mappings
+          reset_stage_state
+        }
+
+        main "$@"
+{{- end }}
+{{- end }}

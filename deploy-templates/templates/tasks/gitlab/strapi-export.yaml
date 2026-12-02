@@ -1,0 +1,60 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: strapi-export
+spec:
+  description: >
+    Runs `strapi export` inside the source cluster's own Strapi pod and
+    copies the resulting archive into the workspace. Touches only this
+    cluster's own namespace -- never a remote cluster, since there's no
+    direct network reach between environment clusters.
+  params:
+    - name: source_namespace
+      type: string
+      default: {{ .Release.Namespace | quote }}
+    - name: strapi_container
+      type: string
+      default: "strapi-cms"   # kubectl get pod strapi-cms-0 -o jsonpath='{.spec.containers[*].name}'
+  workspaces:
+    - name: source
+  steps:
+    - name: resolve-source-pod
+      image: "{{ .Values.global.imageRegistry }}/alpine/kubectl:1.35.0"
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        POD=$(kubectl -n "$(params.source_namespace)" get pods \
+          -l app.kubernetes.io/name=strapi-cms \
+          -o jsonpath='{.items[0].metadata.name}')
+        [ -z "$POD" ] && { echo "No Strapi pod found in $(params.source_namespace)"; exit 1; }
+        printf '%s' "$POD" > $(workspaces.source.path)/source-pod-name.txt
+
+    - name: run-strapi-export
+      image: "{{ .Values.global.imageRegistry }}/alpine/kubectl:1.35.0"
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        SOURCE_POD=$(cat $(workspaces.source.path)/source-pod-name.txt)
+        kubectl -n "$(params.source_namespace)" exec "$SOURCE_POD" -c "$(params.strapi_container)" -- \
+          sh -c "rm -f /tmp/strapi-export.tar && METRIC_PORT=9001 strapi export --no-encrypt --no-compress -f /tmp/strapi-export"
+
+    - name: copy-archive-to-workspace
+      image: "{{ .Values.global.imageRegistry }}/alpine/kubectl:1.35.0"
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        SOURCE_POD=$(cat $(workspaces.source.path)/source-pod-name.txt)
+        kubectl -n "$(params.source_namespace)" cp --retries=5 -c "$(params.strapi_container)" \
+          "${SOURCE_POD}:/tmp/strapi-export.tar" "$(workspaces.source.path)/strapi-export.tar"
+        kubectl -n "$(params.source_namespace)" exec "$SOURCE_POD" -c "$(params.strapi_container)" -- \
+          sh -c "rm -f /tmp/strapi-export.tar" || true
+
+    - name: checksum-archive
+      image: {{ include "pipeline.agent.alpine" . }}
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        cd $(workspaces.source.path)
+        sha256sum strapi-export.tar > strapi-export.tar.sha256
+{{- end }}

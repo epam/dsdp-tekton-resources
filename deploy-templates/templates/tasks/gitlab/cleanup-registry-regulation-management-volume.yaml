@@ -1,0 +1,60 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") (eq .Values.global.deploymentMode "development") }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-registry-regulation-management-volume
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to cleanup registry-regulation-management volume.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to cleanup registry-regulation-management volume.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: cleanup-registry-regulation-management-volume
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        function cleanup_registry_regulation_management_volume() {
+          local registry_regulation_management_pod_name \
+            registry_regulation_management_repositories_data_mount_path
+          registry_regulation_management_pod_name=$(
+            kubectl get pod -l app.kubernetes.io/instance=registry-regulation-management \
+            -o jsonpath='{.items[*].metadata.name}'
+          )
+          registry_regulation_management_repositories_data_mount_path=$(
+            kubectl get pod -l app.kubernetes.io/instance=registry-regulation-management \
+            -o jsonpath='{.items[*].spec.containers[*].volumeMounts[?(@.name=="repositories-data")].mountPath}'
+          )
+          echo "[INFO] Running cleanup of the registry-regulation-management pod's volume"
+          kubectl exec "${registry_regulation_management_pod_name}" -c registry-regulation-management -- bash -c \
+            "rm -rf ${registry_regulation_management_repositories_data_mount_path:?}/*"
+        }
+
+        function main() {
+          cleanup_registry_regulation_management_volume
+        }
+
+        main "$@"
+{{- end }}

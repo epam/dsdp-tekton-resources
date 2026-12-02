@@ -1,0 +1,182 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") .Values.global.drdp.enabled }}
+{{- $secrets := list (dict "name" "db-connection" "secret" (include "tekton-resources.postgres.registryIntegrationSecretName" .) "keys" (list "address" "port")) (dict "name" "db-apps" "secret" .Values.postgres.appSecretName "keys" (list "appRoleName" "histRoleName" "anAdmName" "regOwnerName" "regOwnerPass")) }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: deploy-data-model
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to create a schema of the registry-regulations data model.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to create a schema of the registry-regulations data model.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  {{- if .Values.postgres.ssl.enabled }}
+  volumes:
+    - name: db-ssl
+      secret:
+        secretName: {{ if and .Values.certificate.postgres.enabled (not .Values.global.drdp.enabled) }}{{ include "tekton-resources.certificate.postgresSecretName" . | quote }}{{ else }}{{ include "tekton-resources.postgres.registryIntegrationSecretName" . | quote }}{{ end }}
+        {{- if and .Values.certificate.postgres.enabled (not .Values.global.drdp.enabled) }}
+        defaultMode: {{ .Values.postgres.ssl.defaultMode }}
+        items:
+          - key: ca.crt
+            path: {{ .Values.postgres.ssl.caFile | default "cacert" | quote }}
+          - key: tls.crt
+            path: {{ .Values.postgres.ssl.certFile | default "cert" | quote }}
+          - key: tls.key
+            path: {{ .Values.postgres.ssl.keyFile | default "key_der" | quote }}
+        {{- end }}
+  {{- end }}
+  steps:
+    - name: deploy-data-model
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        {{- include "tekton-resources.secretEnv" $secrets | nindent 8 }}
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: JDBC_PARAMS
+          value: "{{ .Values.postgres.jdbcParams }}"
+      {{- if .Values.postgres.ssl.enabled }}
+      volumeMounts:
+        - name: db-ssl
+          mountPath: "{{ .Values.postgres.ssl.mountPath }}"
+          readOnly: true
+      {{- end }}
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+        {{- include "bash.xtraceHelpers" . | nindent 8 }}
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        STAGE_FOLDER_NAME="data-model"
+        STAGE_NAME="deploy-data-model"
+        REGISTRY_REGULATION_DIR="$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        CLI_OPT="--file=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}"
+        LIQUIBASE_CLASSPATH="/utilities/liquibase/liquibase.jar:/utilities/liquibase/lib/*"
+        CHANGELOG_FILE="data-model/main-liquibase.xml"
+
+        declare CLI_OPT STAGE_STATE_CHANGED \
+          DATABASE_HOST DATABASE_PORT DATABASE_NAME REGISTRY_REGULATIONS_OWNER_ROLE \
+          REGISTRY_REGULATIONS_OWNER_PASS
+        readonly NAMESPACE REGISTRY_REGULATIONS_CLI_JAR REGISTRY_REGULATION_REPOSITORY_NAME \
+          REGISTRY_REGULATION_DIR STAGE_FOLDER_NAME STAGE_NAME LIQUIBASE_CLASSPATH CHANGELOG_FILE
+
+        function ensure_registry_regulations_repository() {
+          if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
+            echo "[ERROR] Expected cloned repository ${REGISTRY_REGULATION_REPOSITORY_NAME} in workspace; run clone-registry-regulations first" >&2
+            exit 1
+          fi
+        }
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        function init_default_values() {
+          DATABASE_NAME='{{ printf "%s_%s_registry" (.Values.clusterName | replace "-" "_") (.Release.Namespace | replace "-" "_") }}'
+          DATABASE_HOST=$(secret_value DB_CONNECTION_ADDRESS)
+          DATABASE_PORT=$(secret_value DB_CONNECTION_PORT)
+          REGISTRY_REGULATIONS_APPLICATION_ROLE=$(secret_value DB_APPS_APPROLENAME)
+          REGISTRY_REGULATIONS_HISTORICAL_DATA_ROLE=$(secret_value DB_APPS_HISTROLENAME)
+          REGISTRY_REGULATIONS_ANALYTICS_ADMIN_ROLE=$(secret_value DB_APPS_ANADMNAME)
+          REGISTRY_REGULATIONS_OWNER_ROLE=$(secret_value DB_APPS_REGOWNERNAME)
+          xtrace_off
+          REGISTRY_REGULATIONS_OWNER_PASS=$(secret_value DB_APPS_REGOWNERPASS)
+          xtrace_restore
+        }
+
+        function build_jdbc_url() {
+          local params="currentSchema=registry,public"
+          if [[ -n "${JDBC_PARAMS:-}" ]]; then
+            params+="&${JDBC_PARAMS#?}"
+          fi
+          echo "jdbc:postgresql://${DATABASE_HOST}:${DATABASE_PORT}/${DATABASE_NAME}?${params}"
+        }
+
+        function deploy_data_model_schema() {
+          local contexts="$1"
+          local jdbc_url
+          jdbc_url="$(build_jdbc_url)"
+
+          echo "[INFO] Running liquibase update for ${DATABASE_NAME} (contexts=${contexts})..."
+          xtrace_off
+          java -cp "${LIQUIBASE_CLASSPATH}" \
+            -Dliquibase.secureParsing=false \
+            -Dddm.role.application="${REGISTRY_REGULATIONS_APPLICATION_ROLE}" \
+            -Dddm.role.historicalData="${REGISTRY_REGULATIONS_HISTORICAL_DATA_ROLE}" \
+            -Dddm.role.analyticsAdmin="${REGISTRY_REGULATIONS_ANALYTICS_ADMIN_ROLE}" \
+            liquibase.integration.commandline.LiquibaseCommandLine \
+            --liquibaseSchemaName=public \
+            --driver=org.postgresql.Driver \
+            --changeLogFile="${CHANGELOG_FILE}" \
+            --url="${jdbc_url}" \
+            --username="${REGISTRY_REGULATIONS_OWNER_ROLE}" \
+            --password="${REGISTRY_REGULATIONS_OWNER_PASS}" \
+            --contexts="${contexts}" \
+            --databaseChangeLogTableName=ddm_db_changelog \
+            --databaseChangeLogLockTableName=ddm_db_changelog_lock \
+            --logLevel=INFO \
+            update
+          xtrace_restore
+        }
+
+        function deploy_data_model() {
+          ensure_registry_regulations_repository
+          pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+
+          echo "[INFO] Looking for the latest changes in ${STAGE_FOLDER_NAME} directory..."
+          if [[ "$(is_stage_state_changed)" == "true" ]]; then
+            init_default_values
+            deploy_data_model_schema "all,pub"
+            deploy_data_model_schema "sub"
+            save_stage_state
+          elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+            echo "[INFO] Skipping ${STAGE_NAME} stage due to no changes"
+          else
+            echo "[ERROR] Failed to retrieve ${STAGE_NAME} stage status" >&2
+            exit 1
+          fi
+
+          popd >/dev/null || exit 1
+        }
+
+        function main() {
+          deploy_data_model
+        }
+
+        main "$@"
+{{- end }}

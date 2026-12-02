@@ -1,0 +1,149 @@
+{{- $bucket := include "s3.bucketName" (dict
+    "clusterName" .Values.clusterName
+    "namespace" .Release.Namespace
+    "bucket" .Values.camelConfigsBucket.name
+) }}
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: process-camel-configs
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task syncs camel route configuration files from the
+    registry-regulations repository camel-configs directory to an S3 bucket.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to process camel configs.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  {{- if .Values.s3.certificateAuthority.private }}
+  volumes:
+    - name: s3-ca
+      secret:
+        secretName: {{ .Values.s3.certificateAuthority.secret.name | quote }}
+  {{- end }}
+  steps:
+    - name: process-camel-configs
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      envFrom:
+        - secretRef:
+            name: {{ .Values.camelConfigsBucket.credentialsSecret | quote }}
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: S3_ENDPOINT
+          value: {{ .Values.s3.minioUrl | quote }}
+        - name: S3_BUCKET
+          value: {{ $bucket | quote }}
+        {{- if .Values.s3.certificateAuthority.private }}
+        - name: AWS_CA_BUNDLE
+          value: {{ include "s3.caCertPath" . | quote }}
+        {{- end }}
+      {{- if .Values.s3.certificateAuthority.private }}
+      volumeMounts:
+        - name: s3-ca
+          mountPath: {{ .Values.s3.certificateAuthority.secret.mountPath | quote }}
+          readOnly: true
+      {{- end }}
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        CAMEL_CONFIGS_DIR_NAME="camel-configs"
+        CAMEL_CONFIGS_DIR="${REGISTRY_REGULATION_REPOSITORY_NAME}/${CAMEL_CONFIGS_DIR_NAME}"
+        STAGE_NAME="process-camel-configs"
+        CLI_OPT="--file=$(pwd)/${CAMEL_CONFIGS_DIR}"
+        DEPLOYMENT_NAME={{ .Values.camelConfigsBucket.gatewayDeployment | quote }}
+
+        declare CLI_OPT STAGE_STATE_CHANGED
+        readonly NAMESPACE REGISTRY_REGULATIONS_CLI_JAR REGISTRY_REGULATION_REPOSITORY_NAME \
+          CAMEL_CONFIGS_DIR_NAME CAMEL_CONFIGS_DIR STAGE_NAME DEPLOYMENT_NAME
+
+        function ensure_registry_regulations_repository() {
+          if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
+            echo "[ERROR] Expected cloned repository ${REGISTRY_REGULATION_REPOSITORY_NAME} in workspace; run clone-registry-regulations first" >&2
+            exit 1
+          fi
+        }
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        function sync_camel_configs() {
+          echo "[INFO] Syncing ${CAMEL_CONFIGS_DIR} to s3://${S3_BUCKET} (endpoint: ${S3_ENDPOINT})"
+          aws s3 sync "${CAMEL_CONFIGS_DIR}" "s3://${S3_BUCKET}" \
+            --delete \
+            --endpoint-url "${S3_ENDPOINT}"
+          echo "[INFO] Camel configs have been successfully synced"
+        }
+
+        function restart_deployment() {
+          echo "[INFO] Restarting deployment/${DEPLOYMENT_NAME}..."
+          kubectl rollout restart "deployment/${DEPLOYMENT_NAME}"
+          kubectl rollout status "deployment/${DEPLOYMENT_NAME}" --timeout=5m
+          echo "[INFO] deployment/${DEPLOYMENT_NAME} is running"
+        }
+
+        function process_camel_configs() {
+          ensure_registry_regulations_repository
+
+          if [[ ! -d "${CAMEL_CONFIGS_DIR}" ]]; then
+            echo "[INFO] No camel-configs directory found in ${REGISTRY_REGULATION_REPOSITORY_NAME}, skipping"
+            return 0
+          fi
+
+          echo "[INFO] Looking for the latest changes in ${CAMEL_CONFIGS_DIR_NAME} directory..."
+          if [[ "$(is_stage_state_changed)" == "true" ]]; then
+            sync_camel_configs
+            restart_deployment
+            save_stage_state
+          elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+            echo "[INFO] Skipping stage ${STAGE_NAME} due to no changes"
+          else
+            echo "[ERROR] Failed to retrieve ${STAGE_NAME} stage status" >&2
+            exit 1
+          fi
+        }
+
+        function main() {
+          process_camel_configs
+        }
+
+        main "$@"
+{{- end }}

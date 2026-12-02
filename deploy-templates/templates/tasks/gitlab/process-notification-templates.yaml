@@ -1,0 +1,201 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+{{- $secrets := list (dict "name" "keycloak-cicd-deployer" "secret" "keycloak-client-cicd-deployer-realm-admin-secret" "keys" (list "clientSecret")) }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: process-notification-templates
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to process templates in notification service.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to process templates in notification service.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: action
+      description: deploy or cleanup.
+      type: string
+      default: "deploy"
+  steps:
+    - name: process-notification-templates
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        {{- include "tekton-resources.secretEnv" $secrets | nindent 8 }}
+        - name: ACTION
+          value: $(params.action)
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+        {{- include "bash.xtraceHelpers" . | nindent 8 }}
+        {{- include "bash.curlSecretHelper" . | nindent 8 }}
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        ACTION="${ACTION:-deploy}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        STAGE_FOLDER_NAME="notifications"
+        STAGE_NAME="process-notification-templates"
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        NOTIFICATION_TEMPLATE_PUBLISHER_JAR="/utilities/notification-template-publisher/notification-template-publisher.jar"
+        CLI_OPT="--file=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}"
+        NOTIFICATION_SERVICE_URL="http://ddm-notification-service:8080"
+
+        declare CLI_OPT STAGE_STATE_CHANGED
+        readonly NAMESPACE STAGE_FOLDER_NAME STAGE_NAME REGISTRY_REGULATIONS_CLI_JAR REGISTRY_REGULATION_REPOSITORY_NAME \
+                 NOTIFICATION_TEMPLATE_PUBLISHER_JAR NOTIFICATION_SERVICE_URL ACTION
+
+        function ensure_registry_regulations_repository() {
+          if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
+            echo "[ERROR] Expected cloned repository ${REGISTRY_REGULATION_REPOSITORY_NAME} in workspace; run clone-registry-regulations first" >&2
+            exit 1
+          fi
+        }
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+             java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        function get_keycloak_client_access_token() {
+          local realm client_id client_secret url token_endpoint token
+
+          realm=$(kubectl get keycloakrealm admin \
+            --template='{{ "{{" }} .spec.realmName {{ "}}" }}')
+          client_id=$(kubectl get keycloakclient cicd-deployer \
+            --template='{{ "{{" }} .spec.clientId {{ "}}" }}')
+          url='{{ include "keycloak.url" . }}'
+          token_endpoint="${url}/auth/realms/${realm}/protocol/openid-connect/token"
+          echo "[INFO] Retrieving Keycloak token..." >&2
+          xtrace_off
+          client_secret=$(secret_value KEYCLOAK_CICD_DEPLOYER_CLIENTSECRET)
+          token=$(curl_secret data "grant_type=client_credentials&client_id=${client_id}&client_secret=${client_secret}" -- \
+            --silent \
+            --retry 5 \
+            --retry-delay 10 \
+            --retry-max-time 60 \
+            --request POST \
+            --header 'Content-Type: application/x-www-form-urlencoded' \
+            --url "${token_endpoint}" | jq -r .access_token)
+          if [[ ${token} == null ]]; then
+            echo "[ERROR] Keycloak token for client cicd-deployer has not been received" >&2
+            exit 1
+          fi
+          echo "${token}"
+          xtrace_restore
+        }
+
+        function notification_available_channels() {
+          local global_region
+          global_region="{{ .Values.global.region }}"
+          if [ "${global_region}" == "ua" ]; then
+            echo "email,inbox,diia"
+          else
+            echo "email,inbox"
+          fi
+        }
+
+        function push_templates() {
+            local available_channels access_token
+
+            available_channels=$(notification_available_channels)
+            echo  "[INFO] Publishing of notification templates"
+
+            xtrace_off
+            access_token=$(get_keycloak_client_access_token)
+            # ACCESS_TOKEN env feeds thirdPartySystems.accessToken (kept off the java command line)
+            (
+                export ACCESS_TOKEN="${access_token}"
+                java -jar "${NOTIFICATION_TEMPLATE_PUBLISHER_JAR}" \
+                    --notification-service.url="${NOTIFICATION_SERVICE_URL}" \
+                    --app.channels-available="${available_channels}" \
+                    --notification_templates
+            ) || {
+                echo "[ERROR] Notification templates publishing failed"
+                exit 1
+            }
+            xtrace_restore
+
+            echo "[INFO] Notification templates have been published"
+        }
+
+        function cleanup_notification_templates() {
+          local access_token available_channels
+
+          available_channels=$(notification_available_channels)
+          xtrace_off
+          access_token=$(get_keycloak_client_access_token)
+
+          # ACCESS_TOKEN env feeds thirdPartySystems.accessToken (kept off the java command line)
+          (
+            export ACCESS_TOKEN="${access_token}"
+            java -jar "${NOTIFICATION_TEMPLATE_PUBLISHER_JAR}" \
+              --notification-service.url="${NOTIFICATION_SERVICE_URL}" \
+              --app.channels-available="${available_channels}" \
+              --cleanup
+          ) || {
+            echo "[ERROR] Notification templates cleanup failed"
+            exit 1
+          }
+          xtrace_restore
+
+          echo "[INFO] Notification templates have been cleaned up"
+        }
+
+        function process_notification_templates() {
+          if [[ "${ACTION}" == "deploy" ]]; then
+            ensure_registry_regulations_repository
+            pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
+            echo "[INFO] Looking for the latest changes in ${STAGE_FOLDER_NAME} directory..."
+            if [[ "$(is_stage_state_changed)" == "true" ]]; then
+              push_templates
+              save_stage_state
+            elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+              echo "[INFO] Skipping ${STAGE_NAME} stage due to no changes"
+            else
+              echo "[ERROR] Filed to retrieve ${STAGE_NAME} stage status" >&2
+              exit 1
+            fi
+
+            popd >/dev/null || exit 1
+          elif [[ "${ACTION}" == "cleanup" ]]; then
+            cleanup_notification_templates
+          fi
+        }
+
+        function main() {
+          process_notification_templates
+        }
+
+        main "$@"
+{{- end }}

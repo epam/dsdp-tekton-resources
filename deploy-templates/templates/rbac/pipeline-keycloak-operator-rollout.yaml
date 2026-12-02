@@ -1,0 +1,29 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipeline-keycloak-operator-rollout-{{ .Release.Namespace }}
+  namespace: user-management
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames:
+      - keycloak-operator
+    verbs: ["get", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-keycloak-operator-rollout-{{ .Release.Namespace }}
+  namespace: user-management
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: pipeline
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipeline-keycloak-operator-rollout-{{ .Release.Namespace }}

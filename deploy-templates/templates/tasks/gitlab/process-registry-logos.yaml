@@ -1,0 +1,199 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: process-registry-logos
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to process registry logos.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to process registry logos.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: action
+      description: deploy or cleanup.
+      type: string
+      default: "deploy"
+  steps:
+    - name: process-registry-logos
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: ACTION
+          value: $(params.action)
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        ACTION="${ACTION:-deploy}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        STAGE_FOLDER_NAME="assets"
+        STAGE_NAME="process-registry-logos"
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+
+        declare CLI_OPT IFS
+        declare -A AUTH_CONFIG_PROPERTIES CONFIG_MAP_PROPERTIES
+        declare -a CHANGED_FILES
+        readonly NAMESPACE REGISTRY_REGULATION_REPOSITORY_NAME STAGE_FOLDER_NAME \
+          STAGE_NAME REGISTRY_REGULATIONS_CLI_JAR ACTION
+
+        function is_assets_dir_exists() {
+          if [[ -d "${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}" ]]; then
+            echo "[INFO] The directory ${STAGE_FOLDER_NAME} exists - OK"
+            return
+          else
+            echo "[ERROR] The directory ${STAGE_FOLDER_NAME} does not exist" >&2
+            exit 1
+          fi
+        }
+
+        function ensure_registry_regulations_repository() {
+          if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
+            echo "[ERROR] Expected cloned repository ${REGISTRY_REGULATION_REPOSITORY_NAME} in workspace; run clone-registry-regulations first" >&2
+            exit 1
+          fi
+        }
+
+        function update_authenticator_config_properties() {
+          local authenticator_name cr_name authenticator_index_in_authflow
+          local -A auth_flows=(
+              ["citizen-portal-dso-citizen-auth-flow"]="ds-citizen-authenticator"
+              ["id-gov-ua-officer"]="id-gov-ua-officer-authenticator"
+              ["officer-portal-dso-officer-auth-flow"]="ds-officer-authenticator"
+          )
+
+          echo "[INFO] Updating keycloak params"
+          for key in "${!auth_flows[@]}"; do
+            cr_name="${key}"
+            authenticator_name="${auth_flows[${key}]}"
+            if kubectl get keycloakauthflows.v1.edp.epam.com "${cr_name}" >/dev/null 2>&1; then
+              authenticator_index_in_authflow=$(
+                kubectl get keycloakauthflows.v1.edp.epam.com "${cr_name}" -o json \
+                | jq '.spec.authenticationExecutions | map(.authenticator == "'"${authenticator_name}"'") | index(true)'
+              )
+              for property in "${!AUTH_CONFIG_PROPERTIES[@]}"; do
+                kubectl patch keycloakauthflows.v1.edp.epam.com "${cr_name}" --type='json' \
+                  --patch="[{'op': 'replace', 'path': '/spec/authenticationExecutions/${authenticator_index_in_authflow}/authenticatorConfig/config/${property}', 'value': '${AUTH_CONFIG_PROPERTIES[${property}]}'}]"
+              done
+            else
+              echo "[INFO] Skipping resource keycloakauthflows.v1.edp.epam.com ${cr_name} because it does not exist."
+            fi
+          done
+        }
+
+        function is_stage_state_changed() {
+          local -a all_changed_files
+
+          echo "[INFO] Checking if the stage status has changed since the previous run."
+          CLI_OPT="--file-detailed=$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/${STAGE_FOLDER_NAME}"
+          all_changed_files=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          IFS=',' read -r -a changed_files_array <<< "${all_changed_files}"
+          for file in "${changed_files_array[@]}"; do
+            if [[ "${file}" != *".gitignore"* ]]; then
+              CHANGED_FILES+=("${file}")
+            fi
+          done
+        }
+
+        function update_logos() {
+          local -A logo_properties=(
+            ["header-logo.svg"]="logoHeader"
+            ["loader-logo.svg"]="logoLoader"
+            ["favicon.png"]="logoFavicon"
+          )
+
+          echo "[INFO] Updating registry logos"
+          for file in "${CHANGED_FILES[@]}"; do
+            logo_file_name=$(basename "${file}")
+
+            if [[ "${!logo_properties[*]}" =~ ${logo_file_name} ]]; then
+              logo_file_encode=$(base64 < registry-regulations/"${file}" | tr -d '\n')
+              AUTH_CONFIG_PROPERTIES["${logo_properties["${logo_file_name}"]}"]="${logo_file_encode}"
+              CONFIG_MAP_PROPERTIES["${logo_file_name}"]="${logo_file_encode}"
+            fi
+          done
+
+          if [[ -z "${CONFIG_MAP_PROPERTIES[*]-}" ]]; then
+            echo "[INFO] The logo files have not been changed"
+          else
+            echo "[INFO] The logo files have been changed"
+            if kubectl get configmap registry-logos >/dev/null 2>&1; then
+              for property in "${!CONFIG_MAP_PROPERTIES[@]}"; do
+                kubectl patch configmap registry-logos --type='json' \
+                  --patch="[{'op': 'replace', 'path': '/binaryData/${property}', 'value': '${CONFIG_MAP_PROPERTIES[${property}]}'}]"
+              done
+            else
+              echo "[INFO] Skipping resource configmap registry-logos because it does not exist"
+            fi
+            update_authenticator_config_properties
+          fi
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          CLI_OPT="--file-detailed=$(find / -type d -name "${REGISTRY_REGULATION_REPOSITORY_NAME}" 2>/dev/null)/${STAGE_FOLDER_NAME}"
+          java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          echo "[INFO] The new state of the ${STAGE_NAME} stage has been successfully saved"
+        }
+
+        function cleanup_logos() {
+          echo "[INFO] Cleaning up registry logos"
+          kubectl patch configmap registry-logos \
+            --type=merge \
+            -p '{
+              "binaryData": {
+                "header-logo.svg": "PHN2ZyB3aWR0aD0iMzYiIGhlaWdodD0iMzYiIHZpZXdCb3g9IjAgMCAzNiAzNiIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBjbGlwLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik0zLjI5MDM5IDMuMjg5NDJMMy4yODk0MiAzLjI5MDM5QzEuOTgwNTYgNC41OTYyNyAxLjI5OTI1IDYuMjY3MzIgMC45NTE4NDEgOC42MzM0OUMwLjYwMTQ2NyAxMS4wMTk5IDAuNiAxNC4wMzY5IDAuNiAxNy45OTY3QzAuNiAyMS45NTY1IDAuNjAxNDY2IDI0Ljk3MzYgMC45NTE4NDUgMjcuMzYwOEMxLjI5OTI1IDI5LjcyNzggMS45ODA2MSAzMS40MDA4IDMuMjg5OSAzMi43MTAxTDMuMjkwMzkgMzIuNzEwNkM0LjU5NjI3IDM0LjAxOTQgNi4yNjczMiAzNC43MDA4IDguNjMzNDkgMzUuMDQ4MkMxMS4wMTk5IDM1LjM5ODUgMTQuMDM2OSAzNS40IDE3Ljk5NjcgMzUuNEMyMS45NTY1IDM1LjQgMjQuOTczNiAzNS4zOTg1IDI3LjM2MDggMzUuMDQ4MkMyOS43Mjc4IDM0LjcwMDcgMzEuNDAwOCAzNC4wMTk0IDMyLjcxMDEgMzIuNzEwMUMzNC4wMTk1IDMxLjQwMDcgMzQuNzAwOCAyOS43MjkyIDM1LjA0ODIgMjcuMzYzM0MzNS4zOTg1IDI0Ljk3NjkgMzUuNCAyMS45NTk4IDM1LjQgMTcuOTk2N0MzNS40IDE0LjAzMzcgMzUuMzk4NSAxMS4wMTY2IDM1LjA0ODIgOC42MzAyMkMzNC43MDA4IDYuMjY0MjMgMzQuMDE5NSA0LjU5Mjc2IDMyLjcxMDEgMy4yODMzOEMzMS40MDA4IDEuOTc3MzUgMjkuNzI5NCAxLjI5NzY0IDI3LjM2MzQgMC45NTEwNTNDMjQuOTc3IDAuNjAxNDYxIDIxLjk1OTggMC42IDE3Ljk5NjcgMC42QzE0LjAzMzYgMC42IDExLjAxNjYgMC42MDE0NjkgOC42MzEwNyAwLjk1MTgzNkM2LjI2NTg4IDEuMjk5MjIgNC41OTYzNiAxLjk4MDQ2IDMuMjkwMzkgMy4yODk0MlpNMzMuMTM0NCAyLjg1OTExQzM2IDUuNzI0NzUgMzYgMTAuMTA0OCAzNiAxNy45OTY3QzM2IDI1Ljg4ODcgMzYgMzAuMjY4NyAzMy4xMzQ0IDMzLjEzNDRDMzAuMjY4NyAzNiAyNS44ODIxIDM2IDE3Ljk5NjcgMzZDMTAuMTExMyAzNiA1LjcyNDc1IDM2IDIuODY1NjQgMzMuMTM0NEMwIDMwLjI2ODcgMCAyNS44ODIxIDAgMTcuOTk2N0MwIDEwLjExMTMgMCA1LjcyNDc1IDIuODY1NjQgMi44NjU2NEM1LjcyNDc1IDAgMTAuMTA0OCAwIDE3Ljk5NjcgMEMyNS44ODg3IDAgMzAuMjY4NyAwIDMzLjEzNDQgMi44NTkxMVoiIGZpbGw9ImJsYWNrIi8+CjxwYXRoIGQ9Ik0xOCAzMEMxNi4zMiAzMCAxNC43NSAyOS42ODUgMTMuMjkgMjkuMDU1QzExLjgzIDI4LjQyNSAxMC41NiAyNy41NyA5LjQ4IDI2LjQ5QzguNCAyNS40MSA3LjU1IDI0LjEzNSA2LjkzIDIyLjY2NUM2LjMxIDIxLjE5NSA2IDE5LjYyIDYgMTcuOTRDNiAxNi4yNiA2LjMxIDE0LjY5NSA2LjkzIDEzLjI0NUM3LjU1IDExLjc5NSA4LjQgMTAuNTMgOS40OCA5LjQ1QzEwLjU2IDguMzcgMTEuODMgNy41MjUgMTMuMjkgNi45MTVDMTQuNzUgNi4zMDUgMTYuMzIgNiAxOCA2QzE5LjY4IDYgMjEuMjUgNi4zMDUgMjIuNzEgNi45MTVDMjQuMTcgNy41MjUgMjUuNDQgOC4zNyAyNi41MiA5LjQ1QzI3LjYgMTAuNTMgMjguNDUgMTEuNzk1IDI5LjA3IDEzLjI0NUMyOS42OSAxNC42OTUgMzAgMTYuMjYgMzAgMTcuOTRDMzAgMTkuNjIgMjkuNjkgMjEuMTk1IDI5LjA3IDIyLjY2NUMyOC40NSAyNC4xMzUgMjcuNiAyNS40MSAyNi41MiAyNi40OUMyNS40NCAyNy41NyAyNC4xNyAyOC40MjUgMjIuNzEgMjkuMDU1QzIxLjI1IDI5LjY4NSAxOS42OCAzMCAxOCAzMFpNMTggMjguMjZDMTguNyAyNy41NCAxOS4yODUgMjYuNzE1IDE5Ljc1NSAyNS43ODVDMjAuMjI1IDI0Ljg1NSAyMC42MSAyMy43NSAyMC45MSAyMi40N0gxNS4xMkMxNS40IDIzLjY3IDE1Ljc3NSAyNC43NSAxNi4yNDUgMjUuNzFDMTYuNzE1IDI2LjY3IDE3LjMgMjcuNTIgMTggMjguMjZaTTE1LjQ1IDI3LjlDMTQuOTUgMjcuMTQgMTQuNTIgMjYuMzIgMTQuMTYgMjUuNDRDMTMuOCAyNC41NiAxMy41IDIzLjU3IDEzLjI2IDIyLjQ3SDguNzZDOS41MiAyMy44OSAxMC40IDI1LjAwNSAxMS40IDI1LjgxNUMxMi40IDI2LjYyNSAxMy43NSAyNy4zMiAxNS40NSAyNy45Wk0yMC41OCAyNy44N0MyMi4wMiAyNy40MSAyMy4zMTUgMjYuNzIgMjQuNDY1IDI1LjhDMjUuNjE1IDI0Ljg4IDI2LjU0IDIzLjc3IDI3LjI0IDIyLjQ3SDIyLjc3QzIyLjUxIDIzLjU1IDIyLjIwNSAyNC41MyAyMS44NTUgMjUuNDFDMjEuNTA1IDI2LjI5IDIxLjA4IDI3LjExIDIwLjU4IDI3Ljg3Wk04LjE2IDIwLjY3SDEyLjkzQzEyLjg3IDIwLjEzIDEyLjgzNSAxOS42NDUgMTIuODI1IDE5LjIxNUMxMi44MTUgMTguNzg1IDEyLjgxIDE4LjM2IDEyLjgxIDE3Ljk0QzEyLjgxIDE3LjQ0IDEyLjgyIDE2Ljk5NSAxMi44NCAxNi42MDVDMTIuODYgMTYuMjE1IDEyLjkgMTUuNzggMTIuOTYgMTUuM0g4LjE2QzguMDIgMTUuNzggNy45MjUgMTYuMjEgNy44NzUgMTYuNTlDNy44MjUgMTYuOTcgNy44IDE3LjQyIDcuOCAxNy45NEM3LjggMTguNDYgNy44MjUgMTguOTI1IDcuODc1IDE5LjMzNUM3LjkyNSAxOS43NDUgOC4wMiAyMC4xOSA4LjE2IDIwLjY3Wk0xNC43OSAyMC42N0gyMS4yNEMyMS4zMiAyMC4wNSAyMS4zNyAxOS41NDUgMjEuMzkgMTkuMTU1QzIxLjQxIDE4Ljc2NSAyMS40MiAxOC4zNiAyMS40MiAxNy45NEMyMS40MiAxNy41NCAyMS40MSAxNy4xNTUgMjEuMzkgMTYuNzg1QzIxLjM3IDE2LjQxNSAyMS4zMiAxNS45MiAyMS4yNCAxNS4zSDE0Ljc5QzE0LjcxIDE1LjkyIDE0LjY2IDE2LjQxNSAxNC42NCAxNi43ODVDMTQuNjIgMTcuMTU1IDE0LjYxIDE3LjU0IDE0LjYxIDE3Ljk0QzE0LjYxIDE4LjM2IDE0LjYyIDE4Ljc2NSAxNC42NCAxOS4xNTVDMTQuNjYgMTkuNTQ1IDE0LjcxIDIwLjA1IDE0Ljc5IDIwLjY3Wk0yMy4wNCAyMC42N0gyNy44NEMyNy45OCAyMC4xOSAyOC4wNzUgMTkuNzQ1IDI4LjEyNSAxOS4zMzVDMjguMTc1IDE4LjkyNSAyOC4yIDE4LjQ2IDI4LjIgMTcuOTRDMjguMiAxNy40MiAyOC4xNzUgMTYuOTcgMjguMTI1IDE2LjU5QzI4LjA3NSAxNi4yMSAyNy45OCAxNS43OCAyNy44NCAxNS4zSDIzLjA3QzIzLjEzIDE2IDIzLjE3IDE2LjUzNSAyMy4xOSAxNi45MDVDMjMuMjEgMTcuMjc1IDIzLjIyIDE3LjYyIDIzLjIyIDE3Ljk0QzIzLjIyIDE4LjM4IDIzLjIwNSAxOC43OTUgMjMuMTc1IDE5LjE4NUMyMy4xNDUgMTkuNTc1IDIzLjEgMjAuMDcgMjMuMDQgMjAuNjdaTTIyLjc0IDEzLjVIMjcuMjRDMjYuNTggMTIuMTIgMjUuNjc1IDEwLjk3IDI0LjUyNSAxMC4wNUMyMy4zNzUgOS4xMyAyMi4wNSA4LjQ4IDIwLjU1IDguMUMyMS4wNSA4Ljg0IDIxLjQ3NSA5LjY0IDIxLjgyNSAxMC41QzIyLjE3NSAxMS4zNiAyMi40OCAxMi4zNiAyMi43NCAxMy41Wk0xNS4xMiAxMy41SDIwLjk0QzIwLjcyIDEyLjQ0IDIwLjM1IDExLjQxNSAxOS44MyAxMC40MjVDMTkuMzEgOS40MzUgMTguNyA4LjU2IDE4IDcuOEMxNy4zNiA4LjM0IDE2LjgyIDkuMDUgMTYuMzggOS45M0MxNS45NCAxMC44MSAxNS41MiAxMiAxNS4xMiAxMy41Wk04Ljc2IDEzLjVIMTMuMjlDMTMuNTEgMTIuNDIgMTMuNzkgMTEuNDU1IDE0LjEzIDEwLjYwNUMxNC40NyA5Ljc1NSAxNC45IDguOTMgMTUuNDIgOC4xM0MxMy45MiA4LjUxIDEyLjYxIDkuMTUgMTEuNDkgMTAuMDVDMTAuMzcgMTAuOTUgOS40NiAxMi4xIDguNzYgMTMuNVoiIGZpbGw9ImJsYWNrIi8+Cjwvc3ZnPgo=",
+                "loader-logo.svg": "PHN2ZyB3aWR0aD0iMzYiIGhlaWdodD0iMzYiIHZpZXdCb3g9IjAgMCAzNiAzNiIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPHBhdGggZD0iTTE4IDMzQzE1LjkgMzMgMTMuOTM3NSAzMi42MDYzIDEyLjExMjUgMzEuODE4OEMxMC4yODc1IDMxLjAzMTMgOC43IDI5Ljk2MjUgNy4zNSAyOC42MTI1QzYgMjcuMjYyNSA0LjkzNzUgMjUuNjY4OCA0LjE2MjUgMjMuODMxM0MzLjM4NzUgMjEuOTkzOCAzIDIwLjAyNSAzIDE3LjkyNUMzIDE1LjgyNSAzLjM4NzUgMTMuODY4OCA0LjE2MjUgMTIuMDU2M0M0LjkzNzUgMTAuMjQzOCA2IDguNjYyNSA3LjM1IDcuMzEyNUM4LjcgNS45NjI1IDEwLjI4NzUgNC45MDYyNSAxMi4xMTI1IDQuMTQzNzVDMTMuOTM3NSAzLjM4MTI1IDE1LjkgMyAxOCAzQzIwLjEgMyAyMi4wNjI1IDMuMzgxMjUgMjMuODg3NSA0LjE0Mzc1QzI1LjcxMjUgNC45MDYyNSAyNy4zIDUuOTYyNSAyOC42NSA3LjMxMjVDMzAgOC42NjI1IDMxLjA2MjUgMTAuMjQzOCAzMS44Mzc1IDEyLjA1NjNDMzIuNjEyNSAxMy44Njg4IDMzIDE1LjgyNSAzMyAxNy45MjVDMzMgMjAuMDI1IDMyLjYxMjUgMjEuOTkzOCAzMS44Mzc1IDIzLjgzMTNDMzEuMDYyNSAyNS42Njg4IDMwIDI3LjI2MjUgMjguNjUgMjguNjEyNUMyNy4zIDI5Ljk2MjUgMjUuNzEyNSAzMS4wMzEzIDIzLjg4NzUgMzEuODE4OEMyMi4wNjI1IDMyLjYwNjMgMjAuMSAzMyAxOCAzM1pNMTggMzAuODI1QzE4Ljg3NSAyOS45MjUgMTkuNjA2MyAyOC44OTM4IDIwLjE5MzggMjcuNzMxM0MyMC43ODEzIDI2LjU2ODggMjEuMjYyNSAyNS4xODc1IDIxLjYzNzUgMjMuNTg3NUgxNC40QzE0Ljc1IDI1LjA4NzUgMTUuMjE4OCAyNi40Mzc1IDE1LjgwNjMgMjcuNjM3NUMxNi4zOTM4IDI4LjgzNzUgMTcuMTI1IDI5LjkgMTggMzAuODI1Wk0xNC44MTI1IDMwLjM3NUMxNC4xODc1IDI5LjQyNSAxMy42NSAyOC40IDEzLjIgMjcuM0MxMi43NSAyNi4yIDEyLjM3NSAyNC45NjI1IDEyLjA3NSAyMy41ODc1SDYuNDVDNy40IDI1LjM2MjUgOC41IDI2Ljc1NjMgOS43NSAyNy43Njg4QzExIDI4Ljc4MTMgMTIuNjg3NSAyOS42NSAxNC44MTI1IDMwLjM3NVpNMjEuMjI1IDMwLjMzNzVDMjMuMDI1IDI5Ljc2MjUgMjQuNjQzOCAyOC45IDI2LjA4MTMgMjcuNzVDMjcuNTE4OCAyNi42IDI4LjY3NSAyNS4yMTI1IDI5LjU1IDIzLjU4NzVIMjMuOTYyNUMyMy42Mzc1IDI0LjkzNzUgMjMuMjU2MyAyNi4xNjI1IDIyLjgxODggMjcuMjYyNUMyMi4zODEzIDI4LjM2MjUgMjEuODUgMjkuMzg3NSAyMS4yMjUgMzAuMzM3NVpNNS43IDIxLjMzNzVIMTEuNjYyNUMxMS41ODc1IDIwLjY2MjUgMTEuNTQzOCAyMC4wNTYzIDExLjUzMTMgMTkuNTE4OEMxMS41MTg4IDE4Ljk4MTMgMTEuNTEyNSAxOC40NSAxMS41MTI1IDE3LjkyNUMxMS41MTI1IDE3LjMgMTEuNTI1IDE2Ljc0MzggMTEuNTUgMTYuMjU2M0MxMS41NzUgMTUuNzY4OCAxMS42MjUgMTUuMjI1IDExLjcgMTQuNjI1SDUuN0M1LjUyNSAxNS4yMjUgNS40MDYyNSAxNS43NjI1IDUuMzQzNzUgMTYuMjM3NUM1LjI4MTI1IDE2LjcxMjUgNS4yNSAxNy4yNzUgNS4yNSAxNy45MjVDNS4yNSAxOC41NzUgNS4yODEyNSAxOS4xNTYzIDUuMzQzNzUgMTkuNjY4OEM1LjQwNjI1IDIwLjE4MTMgNS41MjUgMjAuNzM3NSA1LjcgMjEuMzM3NVpNMTMuOTg3NSAyMS4zMzc1SDIyLjA1QzIyLjE1IDIwLjU2MjUgMjIuMjEyNSAxOS45MzEzIDIyLjIzNzUgMTkuNDQzOEMyMi4yNjI1IDE4Ljk1NjMgMjIuMjc1IDE4LjQ1IDIyLjI3NSAxNy45MjVDMjIuMjc1IDE3LjQyNSAyMi4yNjI1IDE2Ljk0MzggMjIuMjM3NSAxNi40ODEzQzIyLjIxMjUgMTYuMDE4OCAyMi4xNSAxNS40IDIyLjA1IDE0LjYyNUgxMy45ODc1QzEzLjg4NzUgMTUuNCAxMy44MjUgMTYuMDE4OCAxMy44IDE2LjQ4MTNDMTMuNzc1IDE2Ljk0MzggMTMuNzYyNSAxNy40MjUgMTMuNzYyNSAxNy45MjVDMTMuNzYyNSAxOC40NSAxMy43NzUgMTguOTU2MyAxMy44IDE5LjQ0MzhDMTMuODI1IDE5LjkzMTMgMTMuODg3NSAyMC41NjI1IDEzLjk4NzUgMjEuMzM3NVpNMjQuMyAyMS4zMzc1SDMwLjNDMzAuNDc1IDIwLjczNzUgMzAuNTkzOCAyMC4xODEzIDMwLjY1NjMgMTkuNjY4OEMzMC43MTg4IDE5LjE1NjMgMzAuNzUgMTguNTc1IDMwLjc1IDE3LjkyNUMzMC43NSAxNy4yNzUgMzAuNzE4OCAxNi43MTI1IDMwLjY1NjMgMTYuMjM3NUMzMC41OTM4IDE1Ljc2MjUgMzAuNDc1IDE1LjIyNSAzMC4zIDE0LjYyNUgyNC4zMzc1QzI0LjQxMjUgMTUuNSAyNC40NjI1IDE2LjE2ODggMjQuNDg3NSAxNi42MzEzQzI0LjUxMjUgMTcuMDkzOCAyNC41MjUgMTcuNTI1IDI0LjUyNSAxNy45MjVDMjQuNTI1IDE4LjQ3NSAyNC41MDYzIDE4Ljk5MzggMjQuNDY4OCAxOS40ODEzQzI0LjQzMTMgMTkuOTY4OCAyNC4zNzUgMjAuNTg3NSAyNC4zIDIxLjMzNzVaTTIzLjkyNSAxMi4zNzVIMjkuNTVDMjguNzI1IDEwLjY1IDI3LjU5MzggOS4yMTI1IDI2LjE1NjMgOC4wNjI1QzI0LjcxODggNi45MTI1IDIzLjA2MjUgNi4xIDIxLjE4NzUgNS42MjVDMjEuODEyNSA2LjU1IDIyLjM0MzggNy41NSAyMi43ODEzIDguNjI1QzIzLjIxODggOS43IDIzLjYgMTAuOTUgMjMuOTI1IDEyLjM3NVpNMTQuNCAxMi4zNzVIMjEuNjc1QzIxLjQgMTEuMDUgMjAuOTM3NSA5Ljc2ODc1IDIwLjI4NzUgOC41MzEyNUMxOS42Mzc1IDcuMjkzNzUgMTguODc1IDYuMiAxOCA1LjI1QzE3LjIgNS45MjUgMTYuNTI1IDYuODEyNSAxNS45NzUgNy45MTI1QzE1LjQyNSA5LjAxMjUgMTQuOSAxMC41IDE0LjQgMTIuMzc1Wk02LjQ1IDEyLjM3NUgxMi4xMTI1QzEyLjM4NzUgMTEuMDI1IDEyLjczNzUgOS44MTg3NSAxMy4xNjI1IDguNzU2MjVDMTMuNTg3NSA3LjY5Mzc1IDE0LjEyNSA2LjY2MjUgMTQuNzc1IDUuNjYyNUMxMi45IDYuMTM3NSAxMS4yNjI1IDYuOTM3NSA5Ljg2MjUgOC4wNjI1QzguNDYyNSA5LjE4NzUgNy4zMjUgMTAuNjI1IDYuNDUgMTIuMzc1WiIgZmlsbD0iYmxhY2siLz4KPC9zdmc+Cg==",
+                "favicon.png": "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAAsTAAALEwEAmpwYAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAHGSURBVHgB5VftcYMwDH3NAs0IGoERPEJGYINkA9gg2YBskOsEdINmA8gEpBO09tU6C8dyCRfyo3137wwW+rBkZAD+O14wDyR49ew9F4Ox3FsOll8KO8vGB/YwkGWrOBwyAT0kkK1w4MaDZSmcFJYbce9kR/xkgnV2mIlKGHaO136+8XO1ePbg51p/Tz4Q1q9wJ7ZCWa6AEGq9FvPumjNlxPxOsZMFCWOxEq++SejVCNmSKBHKQZiAnBOurUnICCE7MeISqSBhhBTZkNHnAGNdrUQ34NUvyQMmrGBJqhksfnnghPCuayih7x8glIF4YiWE/FqdFWWW99DBMlLk51ieCuATy+EyJYABy+HVj9dUAL0fC+SxxnyspwRAivIlMpJz0CtyXpy2z57yGnbS4SoK4A3L4z0nNAi9IE41YXorLhK6Wpu+ATecU8aBSci4kXUZm1qDGoEQOlYVyfhUS/XzRnFSQT/gVMjPLBmEQbpEhHSK98LOBneiRvoDs/Vze/FshfHqjeWH0K8xEy7qLgqkFPcGofZ8ULUYn3x3rzwGYfyBGR+tnSI7YYH/gyPyzcrJ3AY1E23O/jVzG7Dwo2OPJ/ya/U18A2GKEUlJFnpRAAAAAElFTkSuQmCC"
+              }
+            }'
+          echo "[INFO] The registry logos have been successfully cleaned up"
+        }
+
+        function process_registry_logos() {
+          if [[ "${ACTION}" == "deploy" ]]; then
+            ensure_registry_regulations_repository
+            is_assets_dir_exists
+            is_stage_state_changed
+            if [[ -n "${CHANGED_FILES[*]}" ]]; then
+              update_logos
+              save_stage_state
+            else
+              echo "[INFO] Skipping stage ${STAGE_NAME} due to no changes"
+            fi
+          elif [[ "${ACTION}" == "cleanup" ]]; then
+            cleanup_logos
+          fi
+        }
+
+        function main() {
+          process_registry_logos
+        }
+
+        main "$@"
+{{- end }}

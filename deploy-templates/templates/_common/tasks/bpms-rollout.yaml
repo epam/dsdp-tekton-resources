@@ -44,9 +44,11 @@ spec:
         echo "[INFO] Checking workspace-${PIPELINE_RUN_NAME} configmap for bpms related changes..."
         bpms_config_changed=$(kubectl get configmap "workspace-${PIPELINE_RUN_NAME}" -o jsonpath='{.data.bpmsConfigMapsChanged}')
         if [[ "${bpms_config_changed}" == "true" ]]; then
-          echo "Restarting a bpms deployment..."
+          echo "[INFO] Restarting a bpms deployment..."
           kubectl rollout restart deployment/bpms
-          sleep 5
+          echo "[INFO] Waiting for bpms deployment to become ready..."
+          kubectl rollout status deployment/bpms --timeout=300s
+          echo "[INFO] bpms deployment rolled out successfully."
         else
           echo "[INFO] Skipping bpms rollout due to no changes."
         fi

@@ -11,6 +11,8 @@ rules:
       - ""
     resourceNames:
       - dashboard-info
+      - pipelines-info
+      - triggers-info
     resources:
       - configmaps
     verbs:

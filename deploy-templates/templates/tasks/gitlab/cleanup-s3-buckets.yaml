@@ -1,0 +1,135 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") (eq .Values.global.deploymentMode "development") }}
+{{- /* Optional env vars per bucket credentials secret (S3_CREDS_<BUCKET>_AWS_*): a missing secret is skipped by the script, as before. */}}
+{{- $secrets := list }}
+{{- range .Values.s3.buckets }}
+{{- $secrets = append $secrets (dict "name" (printf "s3-creds-%s" .) "secret" . "keys" (list "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY") "optional" true) }}
+{{- end }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-s3-buckets
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    Cleanup all objects in configured S3 buckets using per-bucket credentials.
+  workspaces:
+    - name: source
+      description: Workspace for execution
+  params:
+    - name: log_level
+      description: info or debug
+      type: string
+      default: "info"
+  {{- if .Values.s3.certificateAuthority.private }}
+  volumes:
+    - name: s3-ca
+      secret:
+        secretName: {{ .Values.s3.certificateAuthority.secret.name | quote }}
+  {{- end }}
+  steps:
+    - name: cleanup-s3-buckets
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        {{- include "tekton-resources.secretEnv" $secrets | nindent 8 }}
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: S3_ENDPOINT
+          value: {{ .Values.s3.minioUrl | quote }}
+        {{- if .Values.s3.certificateAuthority.private }}
+        - name: AWS_CA_BUNDLE
+          value: {{ include "s3.caCertPath" . | quote }}
+        {{- end }}
+      {{- if .Values.s3.certificateAuthority.private }}
+      volumeMounts:
+        - name: s3-ca
+          mountPath: {{ .Values.s3.certificateAuthority.secret.mountPath | quote }}
+          readOnly: true
+      {{- end }}
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+        {{- include "bash.xtraceHelpers" . | nindent 8 }}
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        echo "[INFO] Using endpoint: ${S3_ENDPOINT}"
+
+        credential_secrets=(
+        {{- range .Values.s3.buckets }}
+        "{{ . }}"
+        {{- end }}
+        )
+        s3_buckets=(
+        {{- range .Values.s3.buckets }}
+        "{{ include "s3.bucketName" (dict
+            "clusterName" $.Values.clusterName
+            "namespace" $.Release.Namespace
+            "bucket" .
+            "overrides" $.Values.s3.bucketOverrides
+        ) }}"
+        {{- end }}
+        )
+
+        function cleanup_bucket() {
+          local secret_name="$1" bucket="$2"
+          local AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+
+          echo "[INFO] Bucket ${bucket} (credentials: secret/${secret_name})"
+
+          local creds_prefix="S3_CREDS_${secret_name//-/_}"
+          creds_prefix="${creds_prefix^^}"
+          local key_id_var="${creds_prefix}_AWS_ACCESS_KEY_ID" secret_key_var="${creds_prefix}_AWS_SECRET_ACCESS_KEY"
+
+          # Optional env vars: unset when the secret does not exist.
+          xtrace_off
+          AWS_ACCESS_KEY_ID=""
+          AWS_SECRET_ACCESS_KEY=""
+          if [[ -n "${!key_id_var:-}" ]]; then AWS_ACCESS_KEY_ID=$(secret_value "${key_id_var}"); fi
+          if [[ -n "${!secret_key_var:-}" ]]; then AWS_SECRET_ACCESS_KEY=$(secret_value "${secret_key_var}"); fi
+          xtrace_restore
+          if [[ ${#AWS_ACCESS_KEY_ID} -eq 0 || ${#AWS_SECRET_ACCESS_KEY} -eq 0 ]]; then
+            echo "[WARN] Secret ${secret_name} not found, skipping"
+            return 0
+          fi
+
+          export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+
+          first_key="$(
+            aws s3api list-objects-v2 \
+              --bucket "${bucket}" \
+              --endpoint-url "${S3_ENDPOINT}" \
+              --max-items 1 \
+              --query 'Contents[0].Key' \
+              --output text 2>/dev/null || true
+          )"
+
+          if [[ -z "${first_key}" || "${first_key}" == "None" ]]; then
+            echo "[INFO] Bucket ${bucket} is empty"
+            unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+            return 0
+          fi
+
+          echo "[INFO] Cleaning bucket: ${bucket}"
+
+          aws s3 rm "s3://${bucket}" \
+            --recursive \
+            --endpoint-url "${S3_ENDPOINT}" \
+          || echo "[WARN] Failed to cleanup ${bucket}"
+
+          echo "[INFO] Bucket ${bucket} cleaned successfully"
+
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+        }
+
+        for i in "${!s3_buckets[@]}"; do
+          cleanup_bucket "${credential_secrets[$i]}" "${s3_buckets[$i]}"
+        done
+{{- end }}

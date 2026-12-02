@@ -1,0 +1,92 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: strapi-content-import
+spec:
+  params:
+    - name: source_cluster
+      type: string
+      description: "The cluster that created the export artifact"
+    - name: source_namespace
+      type: string
+      description: "Helm release namespace of the source cluster — used to reconstruct the bucket name: <source_cluster>-<source_namespace>-strapi-migration-artifacts"
+    - name: migration_id
+      type: string
+      description: "Unique migration identifier produced by strapi-content-export (format: <source_cluster>-<timestamp>)"
+    - name: s3_url
+      type: string
+      default: ""
+      description: "Custom S3 endpoint URL. All three s3_* params must be provided to activate a custom bucket."
+    - name: s3_bucket
+      type: string
+      default: ""
+      description: "Custom S3 bucket name. All three s3_* params must be provided to activate a custom bucket."
+    - name: s3_secret_name
+      type: string
+      default: ""
+      description: "Kubernetes Secret with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY for the custom bucket."
+  workspaces:
+    - name: source
+  tasks:
+    - name: check-allowlist
+      taskRef: { kind: Task, name: migration-allowlist-check }
+      params:
+        - name: source_cluster
+          value: $(params.source_cluster)
+        - name: target_cluster
+          value: {{ .Values.clusterName | quote }}
+
+    - name: backup-current-content
+      # Capture the current state BEFORE any destructive action so that
+      # rollback-on-failure can restore it if strapi-import fails.
+      runAfter: ["check-allowlist"]
+      taskRef: { kind: Task, name: strapi-export }
+      params:
+        - name: source_namespace
+          value: {{ .Release.Namespace | quote }}
+      workspaces:
+        - name: source
+          workspace: source
+          subPath: backup   # isolates backup files from the import artifact
+
+    - name: strapi-import
+      runAfter: ["backup-current-content"]
+      taskRef: { kind: Task, name: strapi-import }
+      params:
+        - name: target_namespace
+          value: {{ .Release.Namespace | quote }}
+        - name: source_cluster
+          value: $(params.source_cluster)
+        - name: source_namespace
+          value: $(params.source_namespace)
+        - name: migration_id
+          value: $(params.migration_id)
+        - name: s3_url
+          value: $(params.s3_url)
+        - name: s3_bucket
+          value: $(params.s3_bucket)
+        - name: s3_secret_name
+          value: $(params.s3_secret_name)
+      workspaces:
+        - name: source
+          workspace: source
+          subPath: artifact   # isolates downloaded artifact from backup
+
+  finally:
+    - name: rollback-on-failure
+      # Fires only when strapi-import actually ran and failed -- skipped status
+      # (allowlist denied, backup failed) does NOT trigger rollback.
+      when:
+        - input: $(tasks.strapi-import.status)
+          operator: in
+          values: ["Failed"]
+      taskRef: { kind: Task, name: strapi-rollback }
+      params:
+        - name: target_namespace
+          value: {{ .Release.Namespace | quote }}
+      workspaces:
+        - name: source
+          workspace: source
+          subPath: backup   # reads strapi-export.tar written by backup-current-content
+{{- end }}

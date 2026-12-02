@@ -1,0 +1,206 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") (eq .Values.global.deploymentMode "development") }}
+{{- $p := printf "%s_%s" (.Values.clusterName | replace "-" "_") (.Release.Namespace | replace "-" "_") }}
+{{- $db := printf "%s_%s" $p .Values.strapi.postgres.database }}
+{{- $bucket := include "s3.bucketName" (dict
+    "clusterName" .Values.clusterName
+    "namespace" .Release.Namespace
+    "bucket" .Values.strapi.s3.bucket
+) }}
+{{- $certificateEnabled := and .Values.certificate.postgres.enabled (not .Values.global.drdp.enabled) }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-strapi
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    Development-only: drop and recreate the Strapi PostgreSQL database, purge the Strapi MinIO bucket,
+    clear local uploads in strapi-cms pod(s), and restart the Strapi workload (Deployment or StatefulSet).
+  workspaces:
+    - name: source
+      description: Workspace for task execution (required by platform conventions).
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  {{- if or .Values.postgres.ssl.enabled .Values.s3.certificateAuthority.private }}
+  volumes:
+    {{- if .Values.postgres.ssl.enabled }}
+    - name: db-ssl
+      secret:
+        secretName: {{ if $certificateEnabled }}{{ include "tekton-resources.certificate.postgresSecretName" . }}{{ else }}{{ .Values.postgres.integrationSecretName }}{{ end }}
+        optional: true
+        {{- with .Values.postgres.ssl.volumeItems }}
+        defaultMode: {{ $.Values.postgres.ssl.defaultMode }}
+        items:
+        {{- if $certificateEnabled }}
+          - key: ca.crt
+            path: {{ $.Values.postgres.ssl.caFile | default "cacert" | quote }}
+          - key: tls.crt
+            path: {{ $.Values.postgres.ssl.certFile | default "cert" | quote }}
+          - key: tls.key
+            path: {{ $.Values.postgres.ssl.keyFile | default "key_der" | quote }}
+        {{- else }}
+        {{- range . }}
+          - key: {{ .key | quote }}
+            path: {{ .path | quote }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+    {{- end }}
+    {{- if .Values.s3.certificateAuthority.private }}
+    - name: s3-ca
+      secret:
+        secretName: {{ .Values.s3.certificateAuthority.secret.name }}
+    {{- end }}
+  {{- end }}
+  steps:
+    - name: cleanup-strapi
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      {{- $mountS3Ca := .Values.s3.certificateAuthority.private }}
+      {{- if or .Values.postgres.ssl.enabled $mountS3Ca }}
+      volumeMounts:
+        {{- if .Values.postgres.ssl.enabled }}
+        - name: db-ssl
+          mountPath: "{{ .Values.postgres.ssl.mountPath }}"
+          readOnly: true
+        {{- end }}
+        {{- if $mountS3Ca }}
+        - name: s3-ca
+          mountPath: {{ .Values.s3.certificateAuthority.secret.mountPath }}
+          readOnly: true
+        {{- end }}
+      {{- end }}
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: GLOBAL_DEPLOYMENT_MODE
+          value: {{ .Values.global.deploymentMode | quote }}
+        - name: STRAPI_DB_NAME
+          value: {{ $db | quote }}
+        - name: PGHOST
+          valueFrom:
+            secretKeyRef:
+              name: "{{ .Values.postgres.integrationSecretName }}"
+              key: "address"
+        - name: PGPORT
+          valueFrom:
+            secretKeyRef:
+              name: "{{ .Values.postgres.integrationSecretName }}"
+              key: "port"
+        - name: PGUSER
+          valueFrom:
+            secretKeyRef:
+              name: "{{ .Values.postgres.integrationSecretName }}"
+              key: "username"
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: "{{ .Values.postgres.integrationSecretName }}"
+              key: "password"
+        - name: POSTGRES_SSL_ENABLED
+          value: {{ .Values.postgres.ssl.enabled | quote }}
+        {{- if .Values.postgres.ssl.enabled }}
+        - name: POSTGRES_SSL_MOUNT
+          value: {{ .Values.postgres.ssl.mountPath | quote }}
+        - name: POSTGRES_SSLMODE
+          value: {{ .Values.postgres.ssl.sslmode | default "verify-ca" | quote }}
+        - name: POSTGRES_SSL_CA
+          value: {{ .Values.postgres.ssl.caFile | default "ca.crt" | quote }}
+        - name: POSTGRES_SSL_CERT
+          value: {{ .Values.postgres.ssl.certFile | default "client.crt" | quote }}
+        - name: POSTGRES_SSL_KEY
+          value: {{ .Values.postgres.ssl.keyFile | default "client.key" | quote }}
+        {{- end }}
+        - name: STRAPI_S3_BUCKET
+          value: {{ $bucket | quote }}
+        - name: S3_ENDPOINT
+          value: {{ .Values.s3.minioUrl | quote }}
+        {{- if .Values.s3.certificateAuthority.private }}
+        - name: AWS_CA_BUNDLE
+          value: {{ include "s3.caCertPath" . | quote }}
+        {{- end }}
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.strapi.s3.credentialsSecret }}
+              key: AWS_ACCESS_KEY_ID
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.strapi.s3.credentialsSecret }}
+              key: AWS_SECRET_ACCESS_KEY
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        [[ "${LOG_LEVEL}" == "debug" ]] && set -x
+
+        if [[ "${GLOBAL_DEPLOYMENT_MODE}" != "development" ]]; then
+          echo "[FATAL] cleanup-strapi refused: deployment mode is '${GLOBAL_DEPLOYMENT_MODE}', expected development." >&2
+          exit 1
+        fi
+
+        export PGHOST PGPORT PGUSER PGPASSWORD
+
+        if [[ "${POSTGRES_SSL_ENABLED}" == "true" ]]; then
+          export PGSSLMODE="${POSTGRES_SSLMODE}"
+          export PGSSLROOTCERT="${POSTGRES_SSL_MOUNT}/${POSTGRES_SSL_CA}"
+          export PGSSLCERT="${POSTGRES_SSL_MOUNT}/${POSTGRES_SSL_CERT}"
+          export PGSSLKEY="${POSTGRES_SSL_MOUNT}/${POSTGRES_SSL_KEY}"
+          for f in "${PGSSLROOTCERT}" "${PGSSLCERT}" "${PGSSLKEY}"; do
+            [[ -f "${f}" ]] || { echo "[ERROR] Missing TLS file: ${f}" >&2; exit 1; }
+          done
+        fi
+
+        db="${STRAPI_DB_NAME}"
+        owner="${STRAPI_DB_NAME}_role"
+
+        echo "[INFO] Terminating backends for database ${db}"
+        psql -d postgres -v ON_ERROR_STOP=1 -c \
+          "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${db}' AND pid <> pg_backend_pid();"
+
+        echo "[INFO] Dropping database ${db} (if exists)"
+        psql -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"${db}\";"
+
+        echo "[INFO] Creating database ${db} with owner ${owner}"
+        psql -d postgres -v ON_ERROR_STOP=1 -c \
+          "CREATE DATABASE \"${db}\" WITH OWNER = \"${owner}\";"
+
+        echo "[INFO] PostgreSQL Strapi database refresh complete"
+
+        bucket="${STRAPI_S3_BUCKET:?STRAPI_S3_BUCKET is required}"
+        export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+
+        echo "[INFO] Purging objects in s3://${bucket} via ${S3_ENDPOINT}"
+        aws s3 rm "s3://${bucket}" \
+          --recursive \
+          --endpoint-url "${S3_ENDPOINT}"
+
+        echo "[INFO] Clearing local Strapi uploads folder"
+        while IFS= read -r pod_name; do
+          [[ -n "${pod_name}" ]] || continue
+          kubectl exec "${pod_name}" -c strapi-cms -- sh -c 'rm -rf /opt/app/public/uploads/*'
+        done < <(kubectl get pods -l app.kubernetes.io/name=strapi-cms -o jsonpath='{.items[*].metadata.name}' | tr ' ' '\n')
+
+        echo "[INFO] Restarting Strapi workload"
+        restarted=false
+        for kind in deployment statefulset; do
+          if kubectl get "${kind}" strapi-cms >/dev/null 2>&1; then
+            kubectl rollout restart "${kind}" strapi-cms
+            restarted=true
+          fi
+        done
+        if [[ "${restarted}" != "true" ]]; then
+          echo "[ERROR] Neither Deployment nor StatefulSet 'strapi-cms' found" >&2
+          exit 1
+        fi
+
+        echo "[INFO] S3 Strapi bucket purge complete"
+{{- end }}

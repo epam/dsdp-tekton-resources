@@ -1,0 +1,198 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+{{- $secrets := list (dict "name" "keycloak-cicd-deployer" "secret" "keycloak-client-cicd-deployer-realm-admin-secret" "keys" (list "clientSecret")) }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: process-business-processes
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to process business process changes.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to process business process changes.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: action
+      description: deploy or cleanup.
+      type: string
+      default: "deploy"
+  steps:
+    - name: process-business-processes
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        {{- include "tekton-resources.secretEnv" $secrets | nindent 8 }}
+        - name: ACTION
+          value: $(params.action)
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+        {{- include "bash.xtraceHelpers" . | nindent 8 }}
+        {{- include "bash.curlSecretHelper" . | nindent 8 }}
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        ACTION="${ACTION:-deploy}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        BUSINESS_PROCESS_FOLDER_NAME="bpmn"
+        BUSINESS_RULE_FOLDER_NAME="dmn"
+        STAGE_NAME="process-business-processes"
+        BPMS_DEPLOYMENT_URL="http://bpms:8080/api/deployment"
+        BPMS_PROCESS_DEFINITION_URL="http://bpms:8080/api/process-definition"
+        CLI_OPT="--file-detailed=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${BUSINESS_PROCESS_FOLDER_NAME},$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${BUSINESS_RULE_FOLDER_NAME}"
+
+        declare -a CHANGED_FILES
+        readonly NAMESPACE REGISTRY_REGULATIONS_CLI_JAR REGISTRY_REGULATION_REPOSITORY_NAME \
+          BUSINESS_PROCESS_FOLDER_NAME BUSINESS_RULE_FOLDER_NAME BPMS_DEPLOYMENT_URL BPMS_PROCESS_DEFINITION_URL CLI_OPT ACTION
+
+        function ensure_registry_regulations_repository() {
+          if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
+            echo "[ERROR] Expected cloned repository ${REGISTRY_REGULATION_REPOSITORY_NAME} in workspace; run clone-registry-regulations first" >&2
+            exit 1
+          fi
+        }
+
+        function is_stage_state_changed() {
+          local -a all_changed_files
+
+          echo "[INFO] Checking if the stage status has changed since the previous run."
+          all_changed_files=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          IFS=',' read -r -a changed_files_array <<< "${all_changed_files}"
+          for file in "${changed_files_array[@]}"; do
+            if [[ "${file}" != *".gitkeep"* ]]; then
+              CHANGED_FILES+=("${file}")
+            fi
+          done
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          echo "[INFO] The new state of the ${STAGE_NAME} stage has been successfully saved"
+        }
+
+        function get_keycloak_client_access_token() {
+          local realm client_id client_secret url token_endpoint token
+
+          realm=$(kubectl get keycloakrealm admin \
+            --template='{{ "{{" }} .spec.realmName {{ "}}" }}')
+          client_id=$(kubectl get keycloakclient cicd-deployer \
+            --template='{{ "{{" }} .spec.clientId {{ "}}" }}')
+          url='{{ include "keycloak.url" . }}'
+          token_endpoint="${url}/auth/realms/${realm}/protocol/openid-connect/token"
+          echo "[INFO] Retrieving Keycloak token..." >&2
+          xtrace_off
+          client_secret=$(secret_value KEYCLOAK_CICD_DEPLOYER_CLIENTSECRET)
+          token=$(curl_secret data "grant_type=client_credentials&client_id=${client_id}&client_secret=${client_secret}" -- \
+            --silent \
+            --retry 5 \
+            --retry-delay 10 \
+            --retry-max-time 60 \
+            --request POST \
+            --header 'Content-Type: application/x-www-form-urlencoded' \
+            --url "${token_endpoint}" | jq -r .access_token)
+          if [[ ${token} == null ]]; then
+            echo "[ERROR] Keycloak token for client cicd-deployer has not been received" >&2
+            exit 1
+          fi
+          echo "${token}"
+          xtrace_restore
+        }
+
+        function deploy_changes() {
+          local deploy_url token response_code
+
+          deploy_url="${BPMS_DEPLOYMENT_URL}/create"
+          xtrace_off
+          token=$(get_keycloak_client_access_token)
+          xtrace_restore
+
+          for file in "${CHANGED_FILES[@]}"; do
+            echo "[INFO] Deploying ${file}"
+            xtrace_off
+            response_code=$(
+              curl_secret header "X-Access-Token: ${token}" -- --write-out "%{http_code}" \
+              --output /dev/null \
+              --header "Content-Type: multipart/form-data" \
+              --form "file=@$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${file};type=application/octet-stream" \
+              --silent --request POST \
+              --url "${deploy_url}"
+            )
+            xtrace_restore
+            if [[ "${response_code}" -eq 200 ]]; then
+              echo "[INFO] The ${file} file has been successfully deployed"
+            else
+              echo "[ERROR] Something went wrong while importing file - ${file}!" >&2
+              exit 1
+            fi
+          done
+        }
+
+        function cleanup_business_processes() {
+          local token process_definitions
+
+          xtrace_off
+          token=$(get_keycloak_client_access_token)
+          process_definitions=$(
+            curl_secret header "X-Access-Token: ${token}" -- --silent \
+              --request GET \
+              --header "accept: application/json" \
+              --url "${BPMS_PROCESS_DEFINITION_URL}"
+          )
+          xtrace_restore
+          echo "${process_definitions}" | jq -r '.[].deploymentId' | while read -r deployment_id; do
+            echo "[INFO] Deleting deployment ${deployment_id}"
+            xtrace_off
+            curl_secret header "X-Access-Token: ${token}" -- --silent \
+              --output /dev/null \
+              --request DELETE \
+              "${BPMS_DEPLOYMENT_URL}/${deployment_id}?cascade=true" \
+            || true
+            xtrace_restore
+          done
+        }
+
+        function process_business_processes() {
+          if [[ "${ACTION}" == "deploy" ]]; then
+            ensure_registry_regulations_repository
+            is_stage_state_changed
+            if [[ -n "${CHANGED_FILES[*]}" ]]; then
+              deploy_changes
+              save_stage_state
+            else
+              echo "[INFO] Skipping stage ${STAGE_NAME} due to no changes in the ${BUSINESS_PROCESS_FOLDER_NAME} and ${BUSINESS_RULE_FOLDER_NAME} files"
+            fi
+          elif [[ "${ACTION}" == "cleanup" ]]; then
+            cleanup_business_processes
+          fi
+        }
+
+        function main() {
+          process_business_processes
+        }
+
+        main "$@"
+{{- end }}

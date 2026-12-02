@@ -1,0 +1,30 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") (eq .Values.global.deploymentMode "development") }}
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: cleanup-strapi
+spec:
+  description: >-
+    Development-only pipeline: resets Strapi state by recreating the Strapi PostgreSQL database
+    and purging the configured MinIO (S3-compatible) bucket. Not rendered when global.deploymentMode
+    is not development.
+  workspaces:
+    - name: source
+      description: Workspace passed through to the cleanup task.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  tasks:
+    - name: cleanup-strapi
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      taskRef:
+        kind: Task
+        name: cleanup-strapi
+      workspaces:
+        - name: source
+          workspace: source
+{{- end }}

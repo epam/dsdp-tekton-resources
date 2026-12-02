@@ -1,0 +1,65 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: strapi-content-export
+spec:
+  params:
+    - name: target_cluster
+      type: string
+      description: "Comma-separated list of target cluster names allowed to import this artifact (e.g. aws-devops-cluster1,aws-dev-cluster2)"
+    - name: s3_url
+      type: string
+      default: ""
+      description: "Custom S3 endpoint URL. All three s3_* params must be provided to activate a custom bucket."
+    - name: s3_bucket
+      type: string
+      default: ""
+      description: "Custom S3 bucket name. All three s3_* params must be provided to activate a custom bucket."
+    - name: s3_secret_name
+      type: string
+      default: ""
+      description: "Kubernetes Secret with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY for the custom bucket."
+  results:
+    - name: migration_id
+      description: "Use this value as migration_id when triggering strapi-content-import on the target cluster"
+      value: $(tasks.sign-and-upload.results.migration_id)
+  workspaces:
+    - name: source
+  tasks:
+    - name: check-allowlist
+      taskRef: { kind: Task, name: migration-allowlist-check }
+      params:
+        - name: source_cluster
+          value: {{ .Values.clusterName | quote }}
+        - name: target_cluster
+          value: $(params.target_cluster)
+
+    - name: strapi-export
+      runAfter: ["check-allowlist"]
+      taskRef: { kind: Task, name: strapi-export }
+      params:
+        - name: source_namespace
+          value: {{ .Release.Namespace | quote }}
+      workspaces:
+        - name: source
+          workspace: source
+
+    - name: sign-and-upload
+      runAfter: ["strapi-export"]
+      taskRef: { kind: Task, name: sign-and-upload-artifact }
+      params:
+        - name: source_cluster
+          value: {{ .Values.clusterName | quote }}
+        - name: target_cluster
+          value: $(params.target_cluster)
+        - name: s3_url
+          value: $(params.s3_url)
+        - name: s3_bucket
+          value: $(params.s3_bucket)
+        - name: s3_secret_name
+          value: $(params.s3_secret_name)
+      workspaces:
+        - name: source
+          workspace: source
+{{- end }}

@@ -1,0 +1,168 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+{{- if eq .Values.global.deploymentMode "development" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: process-mock-integration
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    Imports WireMock stub mappings from the mock-integrations directory of
+    the registry-regulations repository. Runs only in development mode.
+  workspaces:
+    - name: source
+      description: >-
+        The workspace containing the cloned registry-regulations repository.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: process-mock-integration
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        WIREMOCK_INTEGRATIONS_DIR_NAME="mock-integrations"
+        WIREMOCK_INTEGRATIONS_DIR="${REGISTRY_REGULATION_REPOSITORY_NAME}/${WIREMOCK_INTEGRATIONS_DIR_NAME}"
+        STAGE_NAME="process-mock-integration"
+        CLI_OPT="--file=$(pwd)/${WIREMOCK_INTEGRATIONS_DIR}"
+        WIREMOCK_URL_MAPPINGS="http://wiremock:9021/__admin/mappings"
+
+        declare STAGE_STATE_CHANGED WIREMOCK_RESPONSE_CODE
+        readonly NAMESPACE REGISTRY_REGULATION_REPOSITORY_NAME \
+          WIREMOCK_INTEGRATIONS_DIR_NAME WIREMOCK_INTEGRATIONS_DIR \
+          STAGE_NAME CLI_OPT WIREMOCK_URL_MAPPINGS
+
+        function ensure_registry_regulations_repository() {
+          if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
+            echo "[ERROR] Expected cloned repository ${REGISTRY_REGULATION_REPOSITORY_NAME} in workspace; run clone-registry-regulations first" >&2
+            exit 1
+          fi
+        }
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        function delete_old_mappings() {
+          echo "[INFO] Deleting old WireMock mappings..."
+          WIREMOCK_RESPONSE_CODE=$(
+            curl --write-out "%{http_code}" \
+              --output /dev/null \
+              --silent --request DELETE \
+              "${WIREMOCK_URL_MAPPINGS}"
+          )
+          if [[ ${WIREMOCK_RESPONSE_CODE} -eq 200 ]]; then
+            echo "[INFO] Old WireMock mappings have been successfully deleted"
+          else
+            echo "[ERROR] Failed to delete old WireMock mappings (HTTP ${WIREMOCK_RESPONSE_CODE})" >&2
+            exit 1
+          fi
+        }
+
+        function import_new_mappings() {
+          for mapping_file in "${mapping_files[@]}"; do
+            echo "[INFO] Importing mapping - ${mapping_file}"
+            WIREMOCK_RESPONSE_CODE=$(
+              curl --write-out "%{http_code}" \
+                --output /dev/null \
+                --header "Content-Type: application/json; charset=UTF-8" \
+                --data "@${mapping_file}" \
+                --silent --request POST \
+                "${WIREMOCK_URL_MAPPINGS}"
+            )
+            if [[ "${WIREMOCK_RESPONSE_CODE}" -eq 201 ]]; then
+              echo "[INFO] ${mapping_file} imported successfully"
+            else
+              echo "[ERROR] Failed to import mapping ${mapping_file} (HTTP ${WIREMOCK_RESPONSE_CODE})" >&2
+              exit 1
+            fi
+          done
+        }
+
+        function save_mappings() {
+          local wiremock_save_url="${WIREMOCK_URL_MAPPINGS}/save"
+          echo "[INFO] Saving WireMock mappings to persistent storage..."
+          WIREMOCK_RESPONSE_CODE=$(
+            curl --write-out "%{http_code}" \
+              --output /dev/null \
+              --silent --request POST \
+              "${wiremock_save_url}"
+          )
+          if [[ ${WIREMOCK_RESPONSE_CODE} -eq 200 ]]; then
+            echo "[INFO] WireMock mappings saved successfully"
+          else
+            echo "[ERROR] Failed to save WireMock mappings (HTTP ${WIREMOCK_RESPONSE_CODE})" >&2
+            exit 1
+          fi
+        }
+
+        function process_wiremock_integrations() {
+          ensure_registry_regulations_repository
+
+          if [[ ! -d "${WIREMOCK_INTEGRATIONS_DIR}" ]]; then
+            echo "[INFO] No ${WIREMOCK_INTEGRATIONS_DIR_NAME} directory found in ${REGISTRY_REGULATION_REPOSITORY_NAME}, skipping"
+            return 0
+          fi
+
+          local mapping_files
+          mapfile -t mapping_files < <(find "${WIREMOCK_INTEGRATIONS_DIR}" -name "*.json" -type f | sort)
+
+          echo "[INFO] Looking for the latest changes in ${WIREMOCK_INTEGRATIONS_DIR_NAME} directory..."
+          if [[ "$(is_stage_state_changed)" == "true" ]]; then
+            delete_old_mappings
+            if [[ ${#mapping_files[@]} -eq 0 ]]; then
+              echo "[INFO] No JSON mapping files found in ${WIREMOCK_INTEGRATIONS_DIR}, all mappings cleared"
+            else
+              import_new_mappings
+            fi
+            save_mappings
+            save_stage_state
+          elif [[ "$(is_stage_state_changed)" == "false" ]]; then
+            echo "[INFO] Skipping stage ${STAGE_NAME} due to no changes"
+          else
+            echo "[ERROR] Failed to retrieve ${STAGE_NAME} stage status" >&2
+            exit 1
+          fi
+        }
+
+        function main() {
+          process_wiremock_integrations
+        }
+
+        main "$@"
+{{- end }}
+{{- end }}

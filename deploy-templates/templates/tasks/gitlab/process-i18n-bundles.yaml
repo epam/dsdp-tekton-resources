@@ -1,0 +1,234 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: process-i18n-bundles
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to process i18n bundles.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to process i18n bundles.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: action
+      description: deploy or cleanup.
+      type: string
+      default: "deploy"
+  steps:
+    - name: process-i18n-bundles
+      image: {{ include "pipeline.agent.java" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: ACTION
+          value: $(params.action)
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        ACTION="${ACTION:-deploy}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+        REGISTRY_REGULATIONS_CLI_JAR="/utilities/registry-regulations-cli/registry-regulations-cli.jar"
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        STAGE_FOLDER_NAME="i18n"
+        STAGE_NAME="process-i18n-bundles"
+        REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME="registry-regulation-i18n-bundle"
+        CLI_OPT="--file=$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}/${STAGE_FOLDER_NAME}"
+        REGISTRY_REGULATION_DIR="$(pwd)/${REGISTRY_REGULATION_REPOSITORY_NAME}"
+
+        declare CLI_OPT STAGE_STATE_CHANGED
+        readonly NAMESPACE STAGE_FOLDER_NAME STAGE_NAME REGISTRY_REGULATION_REPOSITORY_NAME \
+          REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME REGISTRY_REGULATION_DIR ACTION
+
+        function ensure_registry_regulations_repository() {
+          if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
+            echo "[ERROR] Expected cloned repository ${REGISTRY_REGULATION_REPOSITORY_NAME} in workspace; run clone-registry-regulations first" >&2
+            exit 1
+          fi
+        }
+
+        function is_stage_state_changed() {
+          STAGE_STATE_CHANGED=$(
+            java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" plan "${STAGE_NAME}" "${CLI_OPT}" \
+            | awk -F'PlanCommandExecutionStart ' '{print $2}' \
+            | awk -F' PlanCommandExecutionEnd' '{print $1}' \
+            | tr -d '[:space:]'
+          )
+          echo "${STAGE_STATE_CHANGED}"
+        }
+
+        # Detect whether the ConfigMap contains keys for bundles that no longer
+        # exist on disk.  Returns 0 (true) when stale keys are found, 1 otherwise.
+        function has_configmap_stale_keys() {
+          local -a existing_keys
+          local key
+
+          # Nothing to check if the ConfigMap does not exist yet.
+          if ! kubectl get configmap "${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME}" >/dev/null 2>&1; then
+            return 1
+          fi
+
+          # Collect keys that are currently stored in the ConfigMap.
+          readarray -t existing_keys < <(
+            kubectl get configmap "${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME}" -o json \
+              | jq -r '.data | keys[]' 2>/dev/null
+          )
+
+          if [[ ${#existing_keys[@]} -eq 0 ]]; then
+            return 1
+          fi
+
+          # Collect basenames of bundle files that are currently on disk.
+          declare -A current_file_names
+          shopt -s nullglob
+          local disk_files
+          disk_files=("${STAGE_FOLDER_NAME}"/*.json)
+          for f in "${disk_files[@]}"; do
+            current_file_names["$(basename "${f}")"]="1"
+          done
+
+          # If any ConfigMap key is missing from the on-disk files, there are stale entries.
+          for key in "${existing_keys[@]}"; do
+            if [[ -z "${current_file_names[$key]:-}" ]]; then
+              echo "[INFO] Detected stale bundle '${key}' in ConfigMap that no longer exists on disk"
+              return 0
+            fi
+          done
+
+          return 1
+        }
+
+        function save_stage_state() {
+          echo "[INFO] Saving stage state..."
+          STAGE_STATE_CHANGED=$(
+             java -jar -DOPENSHIFT_NAMESPACE="${NAMESPACE}" \
+            "${REGISTRY_REGULATIONS_CLI_JAR}" save "${STAGE_NAME}" "${CLI_OPT}"
+          )
+          echo "[INFO] New state of ${STAGE_NAME} stage was successfully saved."
+        }
+
+        function check_for_i18n_bundles() {
+          local i18n_bundle_files
+          shopt -s nullglob
+          i18n_bundle_files=("${STAGE_FOLDER_NAME}"/*.json)
+          echo "[INFO] Checking for i18n bundles in the ${STAGE_FOLDER_NAME} directory..."
+          if [[ ${#i18n_bundle_files[@]} -eq 0 ]]; then
+            echo "[INFO] No i18n bundles found in the ${STAGE_FOLDER_NAME} directory"
+            delete_registry_regulation_i18n_bundle_configmap
+          else
+            create_registry_regulation_i18n_bundle_configmap
+            update_i18n_bundle i18n_bundle_files
+          fi
+        }
+
+        function create_registry_regulation_i18n_bundle_configmap() {
+          echo "[INFO] Checking for ${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME} configmap existence..."
+          if ! kubectl get configmap "${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME}" >/dev/null 2>&1; then
+            echo "[INFO] Configmap ${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME} doesn't exists"
+            kubectl create configmap "${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME}"
+          else
+            echo "[INFO] Configmap ${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME} exists"
+          fi
+        }
+
+        function delete_registry_regulation_i18n_bundle_configmap() {
+          kubectl delete configmap \
+            --ignore-not-found \
+            --force \
+            "${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME}"
+        }
+
+        function update_i18n_bundle() {
+          local tmp_i18n_bundle_file i18n_bundle_file_json_data existing_keys
+          tmp_i18n_bundle_file="tmp-update-i18n-bundles.json"
+          rm -rf "${tmp_i18n_bundle_file}"
+          kubectl get configmap -o json \
+            "${REGISTRY_REGULATION_I18N_BUNDLE_CONFIGMAP_NAME}" > "${tmp_i18n_bundle_file}"
+
+          # Get existing keys from ConfigMap
+          readarray -t existing_keys < <(jq -r '.data // {} | keys[]' "${tmp_i18n_bundle_file}" 2>/dev/null)
+
+          # Build list of current file basenames
+          declare -A current_files
+          for i18n_bundle_file in "${i18n_bundle_files[@]}"; do
+            current_files["$(basename "${i18n_bundle_file}")"]="1"
+          done
+
+          # Remove keys from ConfigMap that don't have corresponding files
+          for key in "${existing_keys[@]}"; do
+            if [[ -z "${current_files[$key]:-}" ]]; then
+              echo "[INFO] Removing deleted bundle ${key} from ConfigMap..."
+              jq 'del(.data["'"${key}"'"])' "${tmp_i18n_bundle_file}" > output.json \
+                && mv output.json "${tmp_i18n_bundle_file}"
+              echo "[INFO] Bundle ${key} has been successfully removed"
+            fi
+          done
+
+          # Add or update bundles from current files
+          for i18n_bundle_file in "${i18n_bundle_files[@]}"; do
+            i18n_bundle_file_json_data=$(jq '.' "${i18n_bundle_file}")
+            i18n_bundle_file=$(basename "${i18n_bundle_file}")
+            echo "[INFO] Updating ${i18n_bundle_file} bundle..."
+            jq --arg data "${i18n_bundle_file_json_data}" '.data["'"${i18n_bundle_file}"'"]=$data' "${tmp_i18n_bundle_file}" > output.json \
+              && mv output.json "${tmp_i18n_bundle_file}"
+            echo "[INFO] ${i18n_bundle_file} bundle has been successfully updated"
+          done
+          kubectl create -f "${tmp_i18n_bundle_file}" || kubectl replace -f "${tmp_i18n_bundle_file}"
+          rm -rf "${tmp_i18n_bundle_file}"
+        }
+
+        function process_i18n_bundles() {
+          if [[ "${ACTION}" == "deploy" ]]; then
+            ensure_registry_regulations_repository
+            pushd "${REGISTRY_REGULATION_DIR}" >/dev/null || exit 1
+            echo "[INFO] Looking for the latest changes in ${STAGE_FOLDER_NAME} directory..."
+            local stage_changed
+            stage_changed="$(is_stage_state_changed)"
+            if [[ "${stage_changed}" == "true" ]]; then
+              check_for_i18n_bundles
+              save_stage_state
+            elif [[ "${stage_changed}" == "false" ]]; then
+              # Even when no file content has changed, a bundle may have been deleted.
+              # The CLI plan command only hashes files that still exist, so it cannot
+              # detect pure-deletion changes.  We therefore perform an explicit check
+              # against the live ConfigMap and trigger a sync when stale keys are found.
+              if has_configmap_stale_keys; then
+                echo "[INFO] Detected deleted bundle(s) not reflected in ConfigMap – triggering sync"
+                check_for_i18n_bundles
+                save_stage_state
+              else
+                echo "[INFO] Skipping stage ${STAGE_NAME} due to no changes"
+              fi
+            else
+              echo "[ERROR] Failed to retrieve ${STAGE_NAME} stage status" >&2
+              exit 1
+            fi
+            popd >/dev/null || exit 1
+          elif [[ "${ACTION}" == "cleanup" ]]; then
+            delete_registry_regulation_i18n_bundle_configmap
+          fi
+        }
+
+        function main() {
+          process_i18n_bundles
+        }
+
+        main "$@"
+{{- end }}

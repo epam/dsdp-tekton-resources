@@ -34,7 +34,8 @@ spec:
           subPath: business-process-modeler-element-templates.json
       script: |
         #!/usr/bin/env bash
-        set -eu
+        set -euo pipefail
+        IFS=$'\n\t'
 
         LOG_LEVEL="${LOG_LEVEL:-info}"
 
@@ -72,25 +73,11 @@ spec:
 
         readonly LOWCODE_VALIDATOR_JAR NAMESPACE REGULATION_TYPE EXT_INTEGRATION_FILE_TYPE
 
-        function clone_registry_regulations_repository() {
-          local gitserver_name gitserver_user gitlab_host gitlab_token_secret_name \
-            gitlab_token registry_regulations_url_path
-          gitserver_name=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
-            -o jsonpath='{.spec.gitServer}'
-          )
-          gitserver_user=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitUser}')
-          gitlab_host=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitHost}')
-          gitlab_token_secret_name="ci-gitlab"
-          gitlab_token=$(kubectl get secret "${gitlab_token_secret_name}" \
-            --template='{{ "{{" }} .data.token | base64decode {{ "}}" }}'
-          )
-          registry_regulations_url_path=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
-            -o jsonpath='{.spec.gitUrlPath}'
-          )
-
-          # Clone the repository
-          echo "[INFO] Cloning repository - ${REGISTRY_REGULATION_REPOSITORY_NAME}"
-          git clone "https://${gitserver_user}:${gitlab_token}@${gitlab_host}${registry_regulations_url_path}.git"
+        function ensure_registry_regulations_repository() {
+          if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
+            echo "[ERROR] Expected cloned repository ${REGISTRY_REGULATION_REPOSITORY_NAME} in workspace; run clone-registry-regulations first" >&2
+            exit 1
+          fi
         }
 
         function get_all_regulations() {
@@ -183,14 +170,8 @@ spec:
           echo "[INFO] Registry regulations files have been successfully validated"
         }
 
-        function clean_files() {
-          rm -rf "${REGISTRY_REGULATION_REPOSITORY_NAME}"
-        }
-
-        trap clean_files EXIT
-
         function registry_regulations_validation() {
-          clone_registry_regulations_repository
+          ensure_registry_regulations_repository
           pushd "${REGISTRY_REGULATION_REPOSITORY_NAME}" >/dev/null || exit 1
 
           set_validator_params

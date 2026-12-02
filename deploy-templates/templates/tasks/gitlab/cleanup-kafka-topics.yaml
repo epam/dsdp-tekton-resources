@@ -1,0 +1,156 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") (eq .Values.global.deploymentMode "development") }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-kafka-topics
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to cleanup Kafka topics.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to cleanup Kafka topics.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  volumes:
+    - name: kafka-connection-certs
+      secret:
+        secretName: {{ if .Values.certificate.kafka.enabled }}{{ include "tekton-resources.certificate.kafkaSecretName" . }}{{ else }}{{ .Values.kafka.integrationSecretName }}{{ end }}
+        optional: true
+        defaultMode: 0644
+        items:
+        {{- range .Values.kafka.ssl.volumeItems }}
+          - key: {{ .key | quote }}
+            path: {{ .path | quote }}
+        {{- end }}
+  steps:
+    - name: cleanup-kafka-topics
+      image: {{ printf "%s/%s:%s" (default "docker.io" .Values.global.imageRegistry) .Values.kafka.image.repository .Values.kafka.image.tag }}
+      workingDir: $(workspaces.source.path)
+      volumeMounts:
+        - name: kafka-connection-certs
+          mountPath: {{ .Values.kafka.ssl.mountPath | quote }}
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: CLUSTER_NAME
+          value: "{{ .Values.clusterName }}"
+        - name: ENVIRONMENT
+          value: "{{ .Release.Namespace }}"
+        - name: KAFKA_BOOTSTRAP_SERVER
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.kafka.integrationSecretName }}
+              key: ADDRESS_PORT
+        - name: KEYSTORE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ if .Values.certificate.kafka.enabled }}kafka-jks-password{{ else }}{{ .Values.kafka.integrationSecretName }}{{ end }}
+              key: {{ if .Values.certificate.kafka.enabled }}password{{ else }}KEYSTORE_PASSWORD{{ end }}
+        - name: TRUSTSTORE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ if .Values.certificate.kafka.enabled }}kafka-jks-password{{ else }}{{ .Values.kafka.integrationSecretName }}{{ end }}
+              key: {{ if .Values.certificate.kafka.enabled }}password{{ else }}TRUSTSTORE_PASSWORD{{ end }}
+        - name: KEY_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ if .Values.certificate.kafka.enabled }}kafka-jks-password{{ else }}{{ .Values.kafka.integrationSecretName }}{{ end }}
+              key: {{ if .Values.certificate.kafka.enabled }}password{{ else }}KEY_PASSWORD{{ end }}
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+        {{- include "bash.xtraceHelpers" . | nindent 8 }}
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        bootstrap_server="${KAFKA_BOOTSTRAP_SERVER:-localhost:9092}"
+        topics_prefix="${CLUSTER_NAME}-${ENVIRONMENT}"
+        xtrace_off
+        kafka_password="${KAFKA_PASSWORD:-}"
+        xtrace_restore
+
+        kafka_secrets_path="{{ .Values.kafka.ssl.mountPath }}"
+        keystore_location="${kafka_secrets_path}/keystore.jks"
+        truststore_location="${kafka_secrets_path}/truststore.jks"
+        client_config="/tmp/client.properties"
+        delete_json="/tmp/delete-records.json"
+
+        function check_files() {
+          [[ -f "${keystore_location}" ]] || { echo "[ERROR] Missing keystore: ${keystore_location}"; exit 1; }
+          [[ -f "${truststore_location}" ]] || { echo "[ERROR] Missing truststore: ${truststore_location}"; exit 1; }
+        }
+
+        function prepare_kafka_config() {
+          echo "[INFO] Preparing Kafka client properties"
+          cat <<EOF > "${client_config}"
+        security.protocol=SSL
+        ssl.truststore.location=${truststore_location}
+        ssl.truststore.password=${TRUSTSTORE_PASSWORD:-$kafka_password}
+        ssl.keystore.location=${keystore_location}
+        ssl.keystore.password=${KEYSTORE_PASSWORD:-$kafka_password}
+        ssl.key.password=${KEY_PASSWORD:-$kafka_password}
+        EOF
+        }
+
+        function cleanup_kafka_topics() {
+          echo "[INFO] Searching for topics with prefix: ${topics_prefix}"
+
+          local topics
+          topics=$(/opt/kafka/bin/kafka-topics.sh \
+            --bootstrap-server "${bootstrap_server}" \
+            --command-config "${client_config}" \
+            --list | grep "^${topics_prefix}" || true)
+
+          if [[ -z "${topics}" ]]; then
+            echo "[INFO] No topics found matching prefix: ${topics_prefix}"
+            return
+          fi
+
+          for topic in ${topics}; do
+            echo "[INFO] Processing topic: ${topic}"
+
+            local partitions
+            partitions=$(/opt/kafka/bin/kafka-topics.sh \
+              --bootstrap-server "${bootstrap_server}" \
+              --command-config "${client_config}" \
+              --describe --topic "${topic}" | grep "Partition:" | awk '{print $4}')
+
+            echo "{\"partitions\": [" > "${delete_json}"
+            local first=true
+            for p in ${partitions}; do
+              if [[ "${first}" == "false" ]]; then echo "," >> "${delete_json}"; fi
+              echo "{\"topic\": \"${topic}\", \"partition\": ${p}, \"offset\": -1}" >> "${delete_json}"
+              first=false
+            done
+            echo "], \"version\": 1}" >> "${delete_json}"
+
+            echo "[INFO] Deleting records for all partitions in: ${topic}"
+            /opt/kafka/bin/kafka-delete-records.sh \
+              --bootstrap-server "${bootstrap_server}" \
+              --command-config "${client_config}" \
+              --offset-json-file "${delete_json}"
+          done
+
+          echo "[INFO] Kafka cleanup finished"
+        }
+
+        function main() {
+          check_files
+          prepare_kafka_config
+          cleanup_kafka_topics
+        }
+
+        main "$@"
+{{- end }}

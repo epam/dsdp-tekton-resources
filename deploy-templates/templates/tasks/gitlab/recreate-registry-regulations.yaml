@@ -1,0 +1,170 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+{{- $secrets := list (dict "name" "gitlab-token" "secret" "ci-gitlab" "keys" (list "token")) }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: recreate-registry-regulations
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to recreate registry-regulations service.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to recreate registry-regulations service.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: recreate_registry_regulations_from_template
+      description: false or true.
+      type: string
+      default: "false"
+  steps:
+    - name: recreate-registry-regulations
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        {{- include "tekton-resources.secretEnv" $secrets | nindent 8 }}
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: RECREATE_REGISTRY_REGULATIONS_FROM_TEMPLATE
+          value: $(params.recreate_registry_regulations_from_template)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+        {{- include "bash.xtraceHelpers" . | nindent 8 }}
+        {{- include "bash.curlSecretHelper" . | nindent 8 }}
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        RECREATE_REGISTRY_REGULATIONS_FROM_TEMPLATE="${RECREATE_REGISTRY_REGULATIONS_FROM_TEMPLATE:-false}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        REGISTRY_REGULATION_REPOSITORY_NAME="registry-regulations"
+        readonly REGISTRY_REGULATION_REPOSITORY_NAME RECREATE_REGISTRY_REGULATIONS_FROM_TEMPLATE
+
+        function gitlab_urlencode_path() {
+          local path="$1" result="" i c ord
+          for ((i = 0; i < ${#path}; i++)); do
+            c="${path:i:1}"
+            case "$c" in
+              [a-zA-Z0-9._~-]) result+="$c" ;;
+              /) result+="%2F" ;;
+              *)
+                LC_ALL=C printf -v ord '%d' "'$c"
+                result+=$(printf '%%%02X' "$ord")
+                ;;
+            esac
+          done
+          printf '%s' "${result}"
+        }
+
+        function delete_registry_regulations_resources() {
+          local cr_api_version cr_name
+          local -A registry_regulations=(
+            ["codebasebranch.v2.edp.epam.com"]="registry-regulations-main"
+            ["codebase.v2.edp.epam.com"]="registry-regulations"
+            ["secret"]="registry-regulation-state"
+          )
+
+          echo "[INFO] Removing registry-regulations component"
+          for key in "${!registry_regulations[@]}"; do
+            if [[ -z "$1" || "$1" = "${key}" ]]; then
+              cr_api_version="${key}"
+              cr_name="${registry_regulations[${key}]}"
+              kubectl delete "${cr_api_version}" "${cr_name}" --ignore-not-found --force
+            fi
+          done
+        }
+
+        function delete_registry_regulations_repository() {
+          local gitserver_name gitlab_host gitlab_token \
+            registry_regulations_url_path project_path encoded_path http_code
+
+          gitserver_name=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
+            -o jsonpath='{.spec.gitServer}'
+          )
+          gitlab_host=$(kubectl get gitserver "${gitserver_name}" -o jsonpath='{.spec.gitHost}')
+          xtrace_off
+          gitlab_token=$(secret_value GITLAB_TOKEN_TOKEN)
+          xtrace_restore
+          registry_regulations_url_path=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
+            -o jsonpath='{.spec.gitUrlPath}'
+          )
+
+          project_path="${registry_regulations_url_path#/}"
+          if [[ -z "${project_path}" ]]; then
+            echo "[ERROR] Empty git URL path from codebase ${REGISTRY_REGULATION_REPOSITORY_NAME}" >&2
+            exit 1
+          fi
+
+          encoded_path="$(gitlab_urlencode_path "${project_path}")"
+
+          xtrace_off
+          http_code=$(
+            curl_secret header "PRIVATE-TOKEN: ${gitlab_token}" -- --silent --output /dev/null --write-out '%{http_code}' \
+              "https://${gitlab_host}/api/v4/projects/${encoded_path}"
+          )
+          xtrace_restore
+
+          if [[ "${http_code}" == "404" ]]; then
+            echo "[INFO] GitLab project ${project_path} not found, skipping delete"
+            return 0
+          fi
+
+          if [[ "${http_code}" != "200" ]]; then
+            echo "[WARN] Unexpected HTTP ${http_code} when checking GitLab project ${project_path}"
+          fi
+
+          echo "[INFO] Removing GitLab project ${project_path}"
+          xtrace_off
+          http_code=$(
+            curl_secret header "PRIVATE-TOKEN: ${gitlab_token}" -- --silent --output /dev/null --write-out '%{http_code}' \
+              --request DELETE \
+              "https://${gitlab_host}/api/v4/projects/${encoded_path}"
+          )
+          xtrace_restore
+
+          case "${http_code}" in
+            202 | 204)
+              echo "[INFO] GitLab project ${project_path} delete accepted or completed (HTTP ${http_code})"
+              ;;
+            404)
+              echo "[INFO] GitLab project ${project_path} already removed"
+              ;;
+            *)
+              echo "[ERROR] GitLab project delete failed for ${project_path} (HTTP ${http_code})" >&2
+              exit 1
+              ;;
+          esac
+        }
+
+        function create_registry_regulations() {
+          echo "[INFO] Creating registry-regulations codebase"
+          kubectl get configmap registry-regulations -o jsonpath='{.data.registry-regulations}' > ./tmp-registry-regulations.yaml
+          kubectl create -f ./tmp-registry-regulations.yaml || kubectl replace -f ./tmp-registry-regulations.yaml
+        }
+
+        function recreate_registry_regulations() {
+          if [[ "${RECREATE_REGISTRY_REGULATIONS_FROM_TEMPLATE}" == "true" ]]; then
+            delete_registry_regulations_repository
+            delete_registry_regulations_resources ""
+            create_registry_regulations
+          else
+            delete_registry_regulations_resources "secret"
+          fi
+        }
+
+        function main() {
+          recreate_registry_regulations
+        }
+
+        main "$@"
+{{- end }}

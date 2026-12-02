@@ -1,0 +1,67 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: migration-envs-allowlist
+  namespace: {{ .Release.Namespace }}
+data:
+  allowlist.yaml: |
+
+    # --- Category groups: free peer-to-peer migration within a group, no approval ---
+    # Every category is prefixed with its perimeter (idp-/idda-) so two
+    # categories can never collide across perimeters, even if a future
+    # environment on either side happened to want the same short name.
+    interchangeable_groups:
+      idp:
+        perimeter: idp
+        categories: [idp-dev, idp-qa, idp-devops, idp-pen-test, idp-perf, idp-etalon, idp-demo]
+      idda:
+        perimeter: idda
+        categories: [idda-fab]
+
+    # --- Special categories: excluded from the interchangeable groups above ---
+    special_categories:
+      idda-stage: { perimeter: idda }
+      idda-ff:    { perimeter: idda }
+      idda-ff2:   { perimeter: idda }
+
+    # --- Directed cross-category migrations ---
+    # Read as: "source" is allowed to target "list of destinations"
+    # This defines the directed edge ONCE. No syncing both sides.
+    allowed_paths:
+      idp-etalon: [idda-stage]
+      idda-fab:   [idda-stage]
+      idda-stage: [idda-ff, idda-ff2]
+      idda-ff:    [idda-fab, idda-stage, idda-ff2, idp-etalon, idp-dev, idp-qa, idp-devops, idp-pen-test, idp-perf, idp-demo]
+      idda-ff2:   [idda-fab, idda-stage, idda-ff, idp-etalon, idp-dev, idp-qa, idp-devops, idp-pen-test, idp-perf, idp-demo]
+
+    # --- Cluster identity -> category lookup ---
+    cluster_to_category:
+      idp-dev:
+        - aws-dev-cluster1
+        - aws-dev-cluster2
+        - aws-dev-cluster3
+        - aws-dev-cluster4
+        - aws-dev-cluster5
+        - aws-persistent-cluster
+        - aws-rkovtun-cluster
+      idp-qa:
+        - aws-qa-cluster1
+        - aws-qa-cluster2
+        - aws-qa-cluster3
+      idp-pen-test:
+        - aws-pen-test-cluster
+      idp-devops:
+        - aws-devops-cluster1
+      idp-perf:
+        - aws-perf-cluster1
+        - aws-perf-mock
+      idp-etalon:
+        - aws-etalon-cluster
+      idda-stage:
+        - azin-stage-cluster1
+      idda-ff:
+        - azin-ff-cluster1
+      idda-fab:
+        - azin-fab-cluster
+{{- end }}

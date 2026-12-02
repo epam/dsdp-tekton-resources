@@ -1,0 +1,60 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: strapi-rollback
+spec:
+  description: >
+    Restores Strapi content from a pre-import backup stored in the pipeline
+    workspace. Invoked automatically by the content-import pipeline's finally
+    block when strapi-import fails -- the workspace must contain
+    strapi-export.tar written by the backup-current-content step (bound to
+    subPath: backup).
+
+    Deliberately minimal: no download, no checksum, no manifest check --
+    the backup was produced by this pipeline run's own strapi-export step
+    and is trusted implicitly.
+  params:
+    - name: target_namespace
+      type: string
+      default: {{ .Release.Namespace | quote }}
+    - name: strapi_container
+      type: string
+      default: "strapi-cms"
+  workspaces:
+    - name: source
+  steps:
+    - name: resolve-target-pod
+      image: "{{ .Values.global.imageRegistry }}/alpine/kubectl:1.35.0"
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        POD=$(kubectl -n "$(params.target_namespace)" get pods \
+          -l app.kubernetes.io/name=strapi-cms \
+          -o jsonpath='{.items[0].metadata.name}')
+        [ -z "$POD" ] && { echo "No Strapi pod found in $(params.target_namespace)"; exit 1; }
+        printf '%s' "$POD" > $(workspaces.source.path)/rollback-pod-name.txt
+
+    - name: copy-backup-to-pod
+      image: "{{ .Values.global.imageRegistry }}/alpine/kubectl:1.35.0"
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        if [ ! -f "$(workspaces.source.path)/strapi-export.tar" ]; then
+          echo "ERROR: no backup archive found at $(workspaces.source.path)/strapi-export.tar"
+          echo "backup-current-content may not have completed -- nothing to roll back to"
+          exit 1
+        fi
+        TARGET_POD=$(cat $(workspaces.source.path)/rollback-pod-name.txt)
+        kubectl -n "$(params.target_namespace)" cp --retries=5 -c "$(params.strapi_container)" \
+          "$(workspaces.source.path)/strapi-export.tar" "${TARGET_POD}:/tmp/strapi-rollback.tar"
+
+    - name: run-strapi-rollback
+      image: "{{ .Values.global.imageRegistry }}/alpine/kubectl:1.35.0"
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+        TARGET_POD=$(cat $(workspaces.source.path)/rollback-pod-name.txt)
+        kubectl -n "$(params.target_namespace)" exec "$TARGET_POD" -c "$(params.strapi_container)" -- \
+          sh -c "METRIC_PORT=9001 strapi import -f /tmp/strapi-rollback.tar --force && rm -f /tmp/strapi-rollback.tar"
+{{- end }}

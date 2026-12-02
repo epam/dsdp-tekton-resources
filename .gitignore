@@ -3,3 +3,4 @@ CLAUDE.md
 .cursor/
 .idea/
 tekton-resources.iml
+.DS_Store

@@ -1,0 +1,39 @@
+{{- $server := .Values.gitServer }}
+{{- if and (eq $server.provider "gitlab" ) (has $server.provider $.Values.global.gitProviders) }}
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: {{ $server.provider }}-cleanup-template
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+spec:
+  params:
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1
+      kind: PipelineRun
+      metadata:
+        generateName: cleanup-registry-regulations-run-
+        annotations:
+          argocd.argoproj.io/compare-options: IgnoreExtraneous
+          sidecar.istio.io/inject: "true"
+          traffic.sidecar.istio.io/excludeOutboundPorts: "5432,27017,9092,9000"
+      spec:
+        params:
+          - name: log_level
+            value: info
+        pipelineRef:
+          name: cleanup-registry-regulations
+        taskRunTemplate:
+          serviceAccountName: pipeline
+        timeouts:
+          pipeline: 1h0m0s
+        workspaces:
+          - name: source
+            volumeClaimTemplate:
+              spec:
+                accessModes:
+                  - ReadWriteOnce
+                resources:
+                  requests:
+                    storage: 1Gi
+{{- end }}

@@ -67,7 +67,7 @@ spec:
 
         function exec_liquibase_script() {
           local command
-          command="java -cp ${LIQUIBASE_CLASSPATH}"
+          command="java -cp \"${LIQUIBASE_CLASSPATH}\""
           for key in "${!liquibase_cmd_params[@]}"; do
             command+=" -D${key}=${liquibase_cmd_params[${key}]}"
           done
@@ -86,13 +86,7 @@ spec:
           roles_secret_name="citus-roles-secrets"
           operational_cluster_secret_name="operational-pguser-postgres"
           analytical_cluster_secret_name="analytical-pguser-postgres"
-          LIQUIBASE_CLASSPATH="/utilities/liquibase/liquibase.jar:\
-        /utilities/liquibase/lib/picocli.jar:\
-        /utilities/liquibase/lib/postgresql-42.7.9.jar:\
-        /utilities/liquibase/lib/liquibase-ddm-ext.jar:\
-        /utilities/liquibase/lib/jackson-databind.jar:\
-        /utilities/liquibase/lib/jackson-core.jar:\
-        /utilities/liquibase/lib/jackson-annotations.jar"
+          LIQUIBASE_CLASSPATH="/utilities/liquibase/liquibase.jar:/utilities/liquibase/lib/*"
           LIQUIBASE_PRE_DEPLOY_SCRIPT="../../liquibase-repositories/changelog-master-pre-deploy.xml"
           LIQUIBASE_MAIN_SCRIPT="data-model/main-liquibase.xml"
           LIQUIBASE_POST_DEPLOY_SCRIPT="../../liquibase-repositories/changelog-master-post-deploy.xml"

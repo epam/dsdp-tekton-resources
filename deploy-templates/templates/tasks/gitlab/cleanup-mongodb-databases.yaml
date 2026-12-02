@@ -1,0 +1,180 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") (eq .Values.global.deploymentMode "development") }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-mongodb-databases
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to cleanup MongoDB databases.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to cleanup MongoDB databases.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  {{- if .Values.mongodb.ssl.enabled }}
+  volumes:
+    - name: mongodb-connection-certs
+      secret:
+        secretName: {{ if .Values.certificate.mongodb.enabled }}{{ include "tekton-resources.certificate.mongodbSecretName" . }}{{ else }}{{ .Values.mongodb.integrationSecretName | quote }}{{ end }}
+        optional: true
+        defaultMode: 0600
+        items:
+        {{- if .Values.certificate.mongodb.enabled }}
+          - key: ca.crt
+            path: {{ .Values.mongodb.ssl.caFile | default "ca.crt" | quote }}
+          - key: tls.crt
+            path: {{ .Values.mongodb.ssl.certFile | default "client.crt" | quote }}
+          - key: tls.key
+            path: {{ .Values.mongodb.ssl.keyFile | default "client.key" | quote }}
+        {{- else }}
+        {{- range .Values.mongodb.ssl.volumeItems }}
+          - key: {{ .key | quote }}
+            path: {{ .path | quote }}
+        {{- end }}
+        {{- end }}
+  {{- end }}
+  steps:
+    - name: cleanup-mongodb-databases
+      image: {{ printf "%s/%s:%s" (default "docker.io" .Values.global.imageRegistry) .Values.mongodb.image.repository .Values.mongodb.image.tag }}
+      workingDir: $(workspaces.source.path)
+      {{- if .Values.mongodb.ssl.enabled }}
+      volumeMounts:
+        - name: mongodb-connection-certs
+          mountPath: {{ .Values.mongodb.ssl.mountPath | quote }}
+          readOnly: true
+      {{- end }}
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: CLUSTER_NAME
+          value: "{{ .Values.clusterName | replace "-" "_" }}"
+        - name: ENVIRONMENT
+          value: "{{ .Release.Namespace | replace "-" "_" }}"
+        - name: MONGODB_URI
+          valueFrom:
+            secretKeyRef:
+              name: "{{ .Values.mongodb.integrationSecretName }}"
+              key: uri
+        - name: MONGODB_ADMIN_USER
+          valueFrom:
+            secretKeyRef:
+              name: "{{ .Values.mongodb.integrationSecretName }}"
+              key: username
+        - name: MONGODB_ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: "{{ .Values.mongodb.integrationSecretName }}"
+              key: password
+        - name: MONGODB_SSL_ENABLED
+          value: {{ .Values.mongodb.ssl.enabled | quote }}
+        - name: MONGODB_SSL_MOUNT
+          value: {{ .Values.mongodb.ssl.mountPath | quote }}
+        - name: MONGODB_SSL_CA
+          value: {{ .Values.mongodb.ssl.caFile | default "ca.crt" | quote }}
+        - name: MONGODB_SSL_CERT
+          value: {{ .Values.mongodb.ssl.certFile | default "client.crt" | quote }}
+        - name: MONGODB_SSL_KEY
+          value: {{ .Values.mongodb.ssl.keyFile | default "client.key" | quote }}
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+        {{- include "bash.xtraceHelpers" . | nindent 8 }}
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        cluster_name="${CLUSTER_NAME:-cluster}"
+        environment="${ENVIRONMENT:-default}"
+        databases_prefix="${cluster_name}_${environment}"
+
+        # Connection details reach mongosh only through the environment: the eval
+        # script builds the connection string itself, so neither the URI (it may
+        # carry credentials) nor the password appears on the mongosh command line.
+        xtrace_off
+        export CLEANUP_MONGO_URI="${MONGODB_URI:-mongodb://localhost:27017}"
+        export CLEANUP_MONGO_USER="${MONGODB_ADMIN_USER:-admin}"
+        export CLEANUP_MONGO_PASSWORD="${MONGODB_ADMIN_PASSWORD:-admin}"
+        xtrace_restore
+        export CLEANUP_MONGO_TLS_CA="" CLEANUP_MONGO_TLS_PEM=""
+        mongodb_ssl_enabled="${MONGODB_SSL_ENABLED:-false}"
+
+        if [[ "${mongodb_ssl_enabled}" == "true" ]]; then
+          tls_ca_file="${MONGODB_SSL_MOUNT}/${MONGODB_SSL_CA}"
+          tls_client_cert="${MONGODB_SSL_MOUNT}/${MONGODB_SSL_CERT}"
+          tls_client_key="${MONGODB_SSL_MOUNT}/${MONGODB_SSL_KEY}"
+          tls_client_pem="/tmp/client.pem"
+          cat "${tls_client_cert}" "${tls_client_key}" > "${tls_client_pem}"
+
+          [[ -f "${tls_ca_file}" ]] || { echo "[ERROR] Missing CA file: ${tls_ca_file}"; exit 1; }
+          [[ -f "${tls_client_cert}" ]] || { echo "[ERROR] Missing client certificate: ${tls_client_cert}"; exit 1; }
+          [[ -f "${tls_client_key}" ]] || { echo "[ERROR] Missing client key: ${tls_client_key}"; exit 1; }
+          [[ -f "${tls_client_pem}" ]] || { echo "[ERROR] Missing client PEM: ${tls_client_pem}"; exit 1; }
+
+          CLEANUP_MONGO_TLS_CA="${tls_ca_file}"
+          CLEANUP_MONGO_TLS_PEM="${tls_client_pem}"
+        fi
+
+        function cleanup_mongodb_databases() {
+          echo "[INFO] Dropping collections in databases named with prefix: ${databases_prefix}"
+
+          local mongo_eval
+          # connect(): same URI semantics as `mongosh <uri> --username --password`
+          # (authSource / authMechanism from the URI, admin by default).
+          mongo_eval="$(
+            cat <<'EOF'
+        const env = process.env;
+        let uri = env.CLEANUP_MONGO_URI;
+        const scheme = uri.match(/^mongodb(\+srv)?:\/\//);
+        if (!scheme) throw new Error('MONGODB_URI must start with mongodb:// or mongodb+srv://');
+        if (!/^[^/?]*@/.test(uri.slice(scheme[0].length))) {
+          uri = scheme[0] + encodeURIComponent(env.CLEANUP_MONGO_USER) + ':' +
+            encodeURIComponent(env.CLEANUP_MONGO_PASSWORD) + '@' + uri.slice(scheme[0].length);
+        }
+        if (env.CLEANUP_MONGO_TLS_CA) {
+          const rest = uri.slice(scheme[0].length);
+          if (!/\/|\?/.test(rest)) uri += '/';
+          uri += (uri.includes('?') ? '&' : '?') + 'tls=true' +
+            '&tlsCAFile=' + encodeURIComponent(env.CLEANUP_MONGO_TLS_CA) +
+            '&tlsCertificateKeyFile=' + encodeURIComponent(env.CLEANUP_MONGO_TLS_PEM);
+        }
+        db = connect(uri);
+        EOF
+          )"
+          mongo_eval+="$(
+            cat <<EOF
+
+        const prefix = '${databases_prefix}';
+        db.adminCommand('listDatabases').databases
+          .filter(d => d.name.startsWith(prefix))
+          .forEach(dbInfo => {
+            const dbRef = db.getSiblingDB(dbInfo.name);
+            dbRef.getCollectionNames().forEach(c => {
+              print('Dropping: ' + dbInfo.name + '.' + c);
+              dbRef.getCollection(c).drop();
+            });
+          });
+        EOF
+          )"
+
+          mongosh --quiet --nodb --eval "${mongo_eval}"
+
+          echo "[INFO] MongoDB cleanup finished"
+        }
+
+        function main() {
+          cleanup_mongodb_databases
+        }
+
+        main "$@"
+{{- end }}

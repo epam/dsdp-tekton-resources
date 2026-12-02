@@ -1,0 +1,59 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") (eq .Values.global.deploymentMode "development") }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: rollout-restart-cleanup-deployments
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    Restart configured Deployments after cleanup (e.g. to reload external context / integrations).
+  workspaces:
+    - name: source
+      description: Workspace for execution
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: rollout-restart-cleanup-deployments
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        deployments=(
+        {{- range default list .Values.pipelines.cleanup.rolloutRestartDeployments }}
+        "{{ . }}"
+        {{- end }}
+        )
+
+        function rollout_restart_cleanup_deployments() {
+          local deployment
+          for deployment in "${deployments[@]}"; do
+            [[ -n "${deployment}" ]] || continue
+            echo "[INFO] kubectl rollout restart deployment/${deployment}"
+            kubectl rollout restart "deployment/${deployment}"
+          done
+          kubectl rollout restart deployment/keycloak-operator -n user-management
+        }
+
+        function main() {
+          rollout_restart_cleanup_deployments
+        }
+
+        main "$@"
+{{- end }}

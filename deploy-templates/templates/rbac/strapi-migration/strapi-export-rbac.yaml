@@ -1,0 +1,57 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+# Selectable in the Tekton Dashboard's "Create PipelineRun" form -- the human
+# triggering content-export picks this instead of leaving the default
+# "pipeline" (cluster-admin) selected. Deployed in EVERY environment's own
+# namespace (this chart's release namespace), since any environment can act
+# as an export source depending on which Pipeline is run where -- there is no
+# separate per-source-environment file to keep in sync.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: strapi-export-sa
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: strapi-export-pod-exec
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]        # resolve the Strapi pod name via label selector
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]             # the actual "may kubectl exec / kubectl cp" grant
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get"]
+    resourceNames:
+      - migration-envs-allowlist
+      - cluster-environment-metadata
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+    resourceNames:
+      - external-access-s3-strapi-content-migration
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: strapi-export-pod-exec-binding
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tekton-resources.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: strapi-export-sa
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: strapi-export-pod-exec
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

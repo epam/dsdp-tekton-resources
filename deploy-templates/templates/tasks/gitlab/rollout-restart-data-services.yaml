@@ -1,0 +1,60 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") .Values.global.drdp.enabled }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: rollout-restart-data-services
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to restart registry data services deployments.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to restart registry data services deployments.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+  steps:
+    - name: rollout-restart-data-services
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        deployments=(
+          "registry-rest-api"
+          "registry-soap-api"
+        )
+
+        function rollout_restart_data_services() {
+          local deployment
+          for deployment in "${deployments[@]}"; do
+            echo "[INFO] Restarting deployment/${deployment}..."
+            kubectl rollout restart "deployment/${deployment}"
+            echo "[INFO] Waiting for deployment/${deployment} to become ready..."
+            kubectl rollout status "deployment/${deployment}" --timeout=5m
+            echo "[INFO] deployment/${deployment} rolled out successfully."
+          done
+        }
+
+        function main() {
+          rollout_restart_data_services
+        }
+
+        main "$@"
+{{- end }}

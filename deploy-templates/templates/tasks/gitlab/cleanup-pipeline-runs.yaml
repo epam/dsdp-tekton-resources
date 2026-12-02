@@ -1,0 +1,56 @@
+{{- if and (eq .Values.gitServer.provider "gitlab") (eq .Values.global.deploymentMode "development") }}
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: cleanup-pipeline-runs
+  labels:
+    app: tekton
+    collect.logs: plain-text
+spec:
+  description: >-
+    The following task can be used to delete PipelineRuns resources.
+  workspaces:
+    - name: source
+      description: >-
+        The workspaces which can be used to delete PipelineRuns resources.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: pipeline_run_name
+      type: string
+  steps:
+    - name: cleanup-pipeline-runs
+      image: {{ include "pipeline.agent.alpine" . }}
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: LOG_LEVEL
+          value: $(params.log_level)
+        - name: PIPELINE_RUN_NAME
+          value: $(params.pipeline_run_name)
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        LOG_LEVEL="${LOG_LEVEL:-info}"
+        PIPELINE_RUN_NAME="${PIPELINE_RUN_NAME:-mock}"
+
+        if [[ "${LOG_LEVEL}" == "debug" ]]; then
+          set -x
+        fi
+
+        function cleanup_pipeline_runs() {
+          echo "[INFO] Deleting all PipelineRuns resources..."
+          kubectl get pipelinerun --no-headers -o custom-columns=:metadata.name \
+          | grep -v "^${PIPELINE_RUN_NAME}$" \
+          | xargs -r kubectl delete pipelinerun --ignore-not-found --force
+        }
+
+        function main() {
+          cleanup_pipeline_runs
+        }
+
+        main "$@"
+{{- end }}
