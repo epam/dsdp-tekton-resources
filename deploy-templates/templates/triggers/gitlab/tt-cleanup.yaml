@@ -16,7 +16,6 @@ spec:
         annotations:
           argocd.argoproj.io/compare-options: IgnoreExtraneous
           sidecar.istio.io/inject: "true"
-          traffic.sidecar.istio.io/excludeOutboundPorts: "5432,27017,9092,9000"
       spec:
         params:
           - name: log_level

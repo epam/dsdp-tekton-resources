@@ -21,9 +21,9 @@ A Helm chart for Kubernetes
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | agent.alpine.image.name | string | `"tekton-alpine-agent"` |  |
-| agent.alpine.image.version | string | `"0.1.0-SNAPSHOT.19"` |  |
+| agent.alpine.image.version | string | `"0.1.0-SNAPSHOT.20"` |  |
 | agent.java.image.name | string | `"tekton-java-agent"` |  |
-| agent.java.image.version | string | `"0.1.0-SNAPSHOT.47"` |  |
+| agent.java.image.version | string | `"0.1.0-SNAPSHOT.48"` |  |
 | camelConfigsBucket.credentialsSecret | string | `"camel-configs"` |  |
 | camelConfigsBucket.gatewayDeployment | string | `"integration-outbound-gateway"` | Deployment restarted after route sync so that it reloads its routes. |
 | camelConfigsBucket.name | string | `"camel-configs"` |  |
@@ -129,9 +129,6 @@ A Helm chart for Kubernetes
 | mongodb.ssl.volumeItems[2].path | string | `"client.key"` |  |
 | networkPolicy.enabled | bool | `true` |  |
 | networkPolicy.extraIngressFrom | list | `[]` |  |
-| pipelines.cleanup-strapi.failedJobsHistoryLimit | int | `1` |  |
-| pipelines.cleanup-strapi.numPipelineRunsToKeep | int | `3` |  |
-| pipelines.cleanup-strapi.successfulJobsHistoryLimit | int | `1` |  |
 | pipelines.cleanup-version-candidates-data.failedJobsHistoryLimit | int | `1` |  |
 | pipelines.cleanup-version-candidates-data.numPipelineRunsToKeep | int | `3` |  |
 | pipelines.cleanup-version-candidates-data.successfulJobsHistoryLimit | int | `1` |  |
@@ -158,6 +155,9 @@ A Helm chart for Kubernetes
 | pipelines.registry-regulations-code-review.failedJobsHistoryLimit | int | `1` |  |
 | pipelines.registry-regulations-code-review.numPipelineRunsToKeep | int | `3` |  |
 | pipelines.registry-regulations-code-review.successfulJobsHistoryLimit | int | `1` |  |
+| pipelines.registry-regulations-review.failedJobsHistoryLimit | int | `1` |  |
+| pipelines.registry-regulations-review.numPipelineRunsToKeep | int | `3` |  |
+| pipelines.registry-regulations-review.successfulJobsHistoryLimit | int | `1` |  |
 | postgres.appSecretName | string | `"postgresql-app-secrets"` |  |
 | postgres.databases.audit.schemas[0] | string | `"public"` |  |
 | postgres.databases.audit.tablesExcluded[0] | string | `"ddm_db_changelog"` |  |
@@ -224,6 +224,3 @@ A Helm chart for Kubernetes
 | serviceMonitor.jobLabel | string | `"app"` |  |
 | serviceMonitor.namespace | string | `"monitoring"` |  |
 | serviceMonitor.scrapePath | string | `"/actuator/prometheus-text"` |  |
-| strapi.postgres.database | string | `"strapi"` |  |
-| strapi.s3.bucket | string | `"media-uploads"` |  |
-| strapi.s3.credentialsSecret | string | `"media-uploads"` |  |

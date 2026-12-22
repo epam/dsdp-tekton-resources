@@ -187,21 +187,6 @@ spec:
       workspaces:
         - name: source
           workspace: source
-    - name: process-strapi-service-roles
-      params:
-        - name: log_level
-          value: $(params.log_level)
-        - name: action
-          value: "deploy"
-      runAfter:
-        - registry-regulations-validation
-        - process-business-processes-permissions
-      taskRef:
-        kind: Task
-        name: process-strapi-service-roles
-      workspaces:
-        - name: source
-          workspace: source
     - name: process-forms
       params:
         - name: log_level

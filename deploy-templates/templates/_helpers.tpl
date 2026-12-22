@@ -82,7 +82,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{- define "admin-tools.tektonDashboard.pipelineRun.url" }}
-{{- printf "%s%s/%s/%s" ( include "admin-tools.dashboardUrl" . ) "#/namespaces" .Release.Namespace "pipelineruns"}}
+{{- printf "%s/%s/%s/%s" ( include "admin-tools.dashboardUrl" . ) "#/namespaces" .Release.Namespace "pipelineruns"}}
 {{- end }}
 
 

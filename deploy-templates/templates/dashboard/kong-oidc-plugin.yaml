@@ -16,10 +16,7 @@ config:
   unauth_action: redirect
   token_endpoint_auth_method: client_secret_post
   introspection_endpoint: '{{ include "keycloak.url" . }}/auth/realms/{{ template "keycloak.realm" . }}/protocol/openid-connect/token/introspect'
-  session_opts: '{"cookie":{"samesite":"None","secure":true},"storage":"sentinel",
-            "sentinel":{"sentinel_master_name":"mymaster", "sentinel_db":"sessions",
-            "sentinel_host":"{{ .Values.sentinel.host }}", "sentinel_port":"{{ .Values.sentinel.port }}","uselocking":false,
-            "connect_timeout":250}}'
+  session_opts: '{"cookie":{"samesite":"None","secure":true},"storage":"redis","redis":{"connect_timeout":250}}'
   logout_path: /logout
   redirect_uri_path: /{{ .Values.dashboard.authPath }}
 plugin: oidc

@@ -10,7 +10,7 @@ metadata:
 spec:
   triggers:
     - triggerRef: {{ $server.provider }}-build
-{{/*    - triggerRef: {{ $server.provider }}-review*/}}
+    - triggerRef: {{ $server.provider }}-review
   resources:
     kubernetesResource:
       spec:

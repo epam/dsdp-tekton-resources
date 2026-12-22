@@ -1,0 +1,155 @@
+{{- if eq .Values.gitServer.provider "gitlab" }}
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: registry-regulations-review
+spec:
+  description: >-
+    Validates a registry-regulations GitLab merge request before merging.
+  params:
+    - name: log_level
+      description: info or debug.
+      type: string
+      default: "info"
+    - name: git_source_revision
+      description: MR head commit SHA to check out.
+      type: string
+    - name: gitfullrepositoryname
+      description: Full repository path (group/project).
+      type: string
+    - name: pipeline_run_url
+      description: Base Tekton Dashboard PipelineRun URL for status links.
+      type: string
+      default: {{ template "admin-tools.tektonDashboard.pipelineRun.url" . }}
+  tasks:
+    - name: check-tekton-queue
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: pipeline_name
+          value: $(context.pipeline.name)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+        - name: pipeline_queue_action
+          value: "check"
+      taskRef:
+        kind: Task
+        name: tekton-queue
+      workspaces:
+        - name: source
+          workspace: source
+    - name: gitlab-notify
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: git_revision
+          value: $(params.git_source_revision)
+        - name: gitfullrepositoryname
+          value: $(params.gitfullrepositoryname)
+        - name: state
+          value: "running"
+        - name: description
+          value: "Build Started"
+        - name: pipeline_run_url
+          value: $(params.pipeline_run_url)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+      runAfter:
+        - check-tekton-queue
+      taskRef:
+        kind: Task
+        name: gitlab-set-review-status
+    - name: clone-registry-regulations
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: git_revision
+          value: $(params.git_source_revision)
+      runAfter:
+        - gitlab-notify
+      taskRef:
+        kind: Task
+        name: clone-registry-regulations
+      workspaces:
+        - name: source
+          workspace: source
+    - name: registry-regulations-validation
+      params:
+        - name: log_level
+          value: $(params.log_level)
+      runAfter:
+        - clone-registry-regulations
+      taskRef:
+        kind: Task
+        name: registry-regulations-validation
+      workspaces:
+        - name: source
+          workspace: source
+  finally:
+    - name: gitlab-vote-success
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: git_revision
+          value: $(params.git_source_revision)
+        - name: gitfullrepositoryname
+          value: $(params.gitfullrepositoryname)
+        - name: state
+          value: "success"
+        - name: description
+          value: "Build Successful : SUCCESS"
+        - name: pipeline_run_url
+          value: $(params.pipeline_run_url)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+      taskRef:
+        kind: Task
+        name: gitlab-set-review-status
+      when:
+        - input: "$(tasks.status)"
+          operator: in
+          values: ["Succeeded"]
+    - name: gitlab-vote-failure
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: git_revision
+          value: $(params.git_source_revision)
+        - name: gitfullrepositoryname
+          value: $(params.gitfullrepositoryname)
+        - name: state
+          value: "failed"
+        - name: description
+          value: "Build Failed : FAILED"
+        - name: pipeline_run_url
+          value: $(params.pipeline_run_url)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+      taskRef:
+        kind: Task
+        name: gitlab-set-review-status
+      when:
+        - input: "$(tasks.status)"
+          operator: in
+          values: ["Failed"]
+    - name: release-tekton-queue
+      params:
+        - name: log_level
+          value: $(params.log_level)
+        - name: pipeline_name
+          value: $(context.pipeline.name)
+        - name: pipeline_run_name
+          value: $(context.pipelineRun.name)
+        - name: pipeline_queue_action
+          value: "release"
+      taskRef:
+        kind: Task
+        name: tekton-queue
+      workspaces:
+        - name: source
+          workspace: source
+  workspaces:
+    - description: >-
+        Shared workspace for the registry-regulations review pipeline.
+      name: source
+{{- end }}

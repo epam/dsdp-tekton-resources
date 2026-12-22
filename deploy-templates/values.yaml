@@ -2,11 +2,11 @@ agent:
   alpine:
     image:
       name: tekton-alpine-agent
-      version: 0.1.0-SNAPSHOT.19
+      version: 0.1.0-SNAPSHOT.20
   java:
     image:
       name: tekton-java-agent
-      version: 0.1.0-SNAPSHOT.47
+      version: 0.1.0-SNAPSHOT.48
 
 clusterName: dev
 
@@ -294,10 +294,6 @@ pipelines:
     failedJobsHistoryLimit: 1
     numPipelineRunsToKeep: 3
     successfulJobsHistoryLimit: 1
-  cleanup-strapi:
-    failedJobsHistoryLimit: 1
-    numPipelineRunsToKeep: 3
-    successfulJobsHistoryLimit: 1
   history-excerptor:
     failedJobsHistoryLimit: 1
     numPipelineRunsToKeep: 3
@@ -310,13 +306,10 @@ pipelines:
     failedJobsHistoryLimit: 1
     numPipelineRunsToKeep: 3
     successfulJobsHistoryLimit: 1
-
-strapi:
-  postgres:
-    database: strapi
-  s3:
-    bucket: media-uploads
-    credentialsSecret: media-uploads
+  registry-regulations-review:
+    failedJobsHistoryLimit: 1
+    numPipelineRunsToKeep: 3
+    successfulJobsHistoryLimit: 1
 
 sentinel:
   host: redis.example.com

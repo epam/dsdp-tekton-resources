@@ -9,7 +9,8 @@ metadata:
     collect.logs: plain-text
 spec:
   description: >-
-    Clone the registry-regulations Git repository into the shared workspace (GitLab HTTPS).
+    Clone the registry-regulations Git repository into the shared workspace
+    (GitLab HTTPS). Optionally checks out a specific commit SHA for MR review.
   workspaces:
     - name: source
       description: Workspace where the repository is cloned.
@@ -26,6 +27,12 @@ spec:
       description: Secret name holding the GitLab token (key token).
       type: string
       default: "ci-gitlab"
+    - name: git_revision
+      description: >-
+        Specific commit SHA to check out after cloning. Leave empty to stay on
+        the default branch (used by the build pipeline).
+      type: string
+      default: ""
   steps:
     - name: clone-registry-regulations
       image: {{ include "pipeline.agent.alpine" . }}
@@ -36,6 +43,8 @@ spec:
           value: $(params.log_level)
         - name: REPOSITORY_NAME
           value: $(params.repository_name)
+        - name: GIT_REVISION
+          value: $(params.git_revision)
       script: |
         #!/usr/bin/env bash
         set -euo pipefail
@@ -48,8 +57,6 @@ spec:
         if [[ "${LOG_LEVEL}" == "debug" ]]; then
           set -x
         fi
-
-        readonly REGISTRY_REGULATION_REPOSITORY_NAME
 
         gitserver_name=$(kubectl get codebase "${REGISTRY_REGULATION_REPOSITORY_NAME}" \
           -o jsonpath='{.spec.gitServer}')
@@ -65,6 +72,10 @@ spec:
         export GIT_CLONE_TOKEN
         xtrace_restore
         export GIT_CLONE_USER="${gitserver_user}"
+        clone_args=()
+        if [[ -n "${GIT_REVISION}" ]]; then
+          clone_args+=(--no-single-branch)
+        fi
         # The token reaches git through an inline credential helper that reads it from
         # the environment: it is never part of the URL, git's command line, .git/config
         # or git's error messages. The empty helper first disables any configured helper
@@ -72,8 +83,12 @@ spec:
         git \
           -c credential.helper= \
           -c credential.helper='!f() { test "$1" = get || return 0; echo "username=${GIT_CLONE_USER}"; echo "password=${GIT_CLONE_TOKEN}"; }; f' \
-          clone "https://${gitlab_host}${registry_regulations_url_path}.git" \
+          clone "${clone_args[@]}" "https://${gitlab_host}${registry_regulations_url_path}.git" \
           "${REGISTRY_REGULATION_REPOSITORY_NAME}"
+        if [[ -n "${GIT_REVISION}" ]]; then
+          echo "[INFO] Checking out MR head revision ${GIT_REVISION}"
+          git -C "${REGISTRY_REGULATION_REPOSITORY_NAME}" checkout "${GIT_REVISION}"
+        fi
         unset GIT_CLONE_TOKEN GIT_CLONE_USER
         echo "[INFO] Clone completed at ${PWD}/${REGISTRY_REGULATION_REPOSITORY_NAME}"
 {{- end }}

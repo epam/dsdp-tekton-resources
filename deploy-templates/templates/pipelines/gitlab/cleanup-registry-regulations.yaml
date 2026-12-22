@@ -6,7 +6,6 @@ metadata:
   name: cleanup-registry-regulations
   annotations:
     sidecar.istio.io/inject: "true"
-    traffic.sidecar.istio.io/excludeOutboundPorts: "5432,27017,9092,9000"
 spec:
   description: >-
     The following pipeline can be used to cleanup of the registry-regulations and its related resources.
@@ -136,20 +135,6 @@ spec:
       workspaces:
         - name: source
           workspace: source
-    - name: process-strapi-service-roles
-      params:
-        - name: log_level
-          value: $(params.log_level)
-        - name: action
-          value: "cleanup"
-      runAfter:
-        - clone-registry-regulations
-      taskRef:
-        kind: Task
-        name: process-strapi-service-roles
-      workspaces:
-        - name: source
-          workspace: source
     - name: process-forms
       params:
         - name: log_level
@@ -221,7 +206,6 @@ spec:
         - process-registry-settings
         - process-keycloak-roles
         - process-business-processes-permissions
-        - process-strapi-service-roles
         - process-forms
         - process-notification-templates
         - process-excerpts
@@ -245,7 +229,6 @@ spec:
         - process-registry-settings
         - process-keycloak-roles
         - process-business-processes-permissions
-        - process-strapi-service-roles
         - process-forms
         - process-notification-templates
         - process-excerpts
@@ -269,7 +252,6 @@ spec:
         - process-registry-settings
         - process-keycloak-roles
         - process-business-processes-permissions
-        - process-strapi-service-roles
         - process-forms
         - process-notification-templates
         - process-excerpts
@@ -296,7 +278,6 @@ spec:
         - process-registry-settings
         - process-keycloak-roles
         - process-business-processes-permissions
-        - process-strapi-service-roles
         - process-forms
         - process-notification-templates
         - process-excerpts
@@ -320,7 +301,6 @@ spec:
         - process-registry-settings
         - process-keycloak-roles
         - process-business-processes-permissions
-        - process-strapi-service-roles
         - process-forms
         - process-notification-templates
         - process-excerpts
@@ -344,7 +324,6 @@ spec:
         - process-registry-settings
         - process-keycloak-roles
         - process-business-processes-permissions
-        - process-strapi-service-roles
         - process-forms
         - process-notification-templates
         - process-excerpts
@@ -368,7 +347,6 @@ spec:
         - process-registry-settings
         - process-keycloak-roles
         - process-business-processes-permissions
-        - process-strapi-service-roles
         - process-forms
         - process-notification-templates
         - process-excerpts
@@ -392,7 +370,6 @@ spec:
         - process-registry-settings
         - process-keycloak-roles
         - process-business-processes-permissions
-        - process-strapi-service-roles
         - process-forms
         - process-notification-templates
         - process-excerpts

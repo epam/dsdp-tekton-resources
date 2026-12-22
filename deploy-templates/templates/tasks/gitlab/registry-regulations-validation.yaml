@@ -18,9 +18,6 @@ spec:
       description: info or debug.
       type: string
       default: "info"
-  results:
-    - name: stepStatus
-      description: The status of the task's step
   steps:
     - name: registry-regulations-validation
       image: {{ include "pipeline.agent.java" . }}
@@ -71,7 +68,7 @@ spec:
 {{/*          ["INBOUND"]="inbound.yml"*/}}
 {{/*        )*/}}
 
-        readonly LOWCODE_VALIDATOR_JAR NAMESPACE REGULATION_TYPE EXT_INTEGRATION_FILE_TYPE
+        readonly LOWCODE_VALIDATOR_JAR NAMESPACE REGULATION_TYPE
 
         function ensure_registry_regulations_repository() {
           if [[ ! -d "${REGISTRY_REGULATION_REPOSITORY_NAME}" ]]; then
@@ -159,13 +156,11 @@ spec:
           echo "[INFO] Registry regulations files validation"
           sh -c "$CMD"
           step_status=${?}
-          echo -n "${step_status}" > /tekton/results/stepStatus
 
           if [ "${step_status}" -ne 0 ]; then
-            echo "[WARNING] Registry regulations files did not pass validation"
-            echo "[WARNING] It is strongly recommended to fix all the errors before proceeding with the change"
-            echo "[WARNING] The pipeline status set as unstable"
-            exit 0
+            echo "[ERROR] Registry regulations files did not pass validation"
+            echo "[ERROR] Fix all errors before merging this change"
+            exit 1
           fi
           echo "[INFO] Registry regulations files have been successfully validated"
         }
